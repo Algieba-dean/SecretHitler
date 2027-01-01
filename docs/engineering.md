@@ -27,3 +27,18 @@
 - Rust 使用 rustfmt、Clippy、proptest 和 Criterion。Python 使用 Ruff、Pyright、pytest 和 Hypothesis。
 - 前端使用 Vitest 与 Playwright。使用 pre-commit 和 GitHub Actions 按模块启用检查，首期以 Windows 为验收平台。
 - 从统一对局入口验证法案守恒、身份名额、出局限制、合法行动、信息隔离与重放一致性。随机对局在明确的阶段期限与合法行动条件下检查终局，触及测试步数上限时保留复现记录，不判为正常胜负。
+
+### 独立构建与检查 Rust 核心
+
+Windows x64 安装 Visual Studio Build Tools 的 C++ 桌面开发工作负载、Windows SDK 和 rustup 的 stable MSVC 工具链。在仓库根目录执行以下 PowerShell 命令。首次构建需下载锁文件列出的依赖。
+
+```powershell
+rustup component add rustfmt clippy
+cargo test -p game-core --locked
+cargo fmt -p game-core --check
+cargo clippy -p game-core --locked --all-targets -- -D warnings
+```
+
+可用 `uv tool install pre-commit` 安装提交检查工具，再运行 `pre-commit install` 和 `pre-commit run --all-files`。单独复验开局场景用 `cargo test -p game-core --locked --test opening`。
+
+`new_game(Config::new(7))` 默认采用规则版本 1 与 A 组。座位从 0 开始，牌序从顶到底。可信控制器按需设置 `Config.seed` 与 `Config.opening`，省略种子时自动从操作系统获取，指定开局时以实际分配为准。审计通过 `Game::seed` 和 `Game::opening` 保留两者，跨版本回放应以实际分配为准。策略仅接收自己座位的 `observe` 与 `legal_actions` 结果。

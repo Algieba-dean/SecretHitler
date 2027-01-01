@@ -1,0 +1,21 @@
+repos:
+  - repo: local
+    hooks:
+      - id: fmt
+        name: Rust formatting
+        language: system
+        entry: cargo fmt -p game-core --check
+        pass_filenames: false
+        files: '(^Cargo\.|^crates/game-core/)'
+      - id: clippy
+        name: Rust core lint
+        language: system
+        entry: cargo clippy -p game-core --locked --all-targets -- -D warnings
+        pass_filenames: false
+        files: '(^Cargo\.|^crates/game-core/)'
+      - id: core-tests
+        name: Rust core tests
+        language: system
+        entry: cargo test -p game-core --locked
+        pass_filenames: false
+        files: '(^Cargo\.|^crates/game-core/)'

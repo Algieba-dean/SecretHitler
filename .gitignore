@@ -2,3 +2,4 @@
 /.codex/
 .env
 .env.local
+/target/

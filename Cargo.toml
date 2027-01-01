@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/game-core"]
+resolver = "3"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+rand = "0.9"
