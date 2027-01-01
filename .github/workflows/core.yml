@@ -11,3 +11,26 @@ jobs:
       - run: cargo +stable fmt -p game-core --check
       - run: cargo +stable clippy -p game-core --locked --all-targets -- -D warnings
       - run: cargo +stable test -p game-core --locked
+  python:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.6.10"
+      - run: uv sync --locked --reinstall-package game-python
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo +stable test --workspace --locked
+      - run: uv run --locked python -c "from game_python import new_game; new_game(5)"
+      - run: uv run --locked ruff check tests/python game_python.pyi
+      - run: uv run --locked ruff format --check tests/python game_python.pyi
+      - run: uv run --locked pyright
+      - run: uv run --locked pytest

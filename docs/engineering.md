@@ -42,3 +42,34 @@ cargo clippy -p game-core --locked --all-targets -- -D warnings
 可用 `uv tool install pre-commit` 安装提交检查工具，再运行 `pre-commit install` 和 `pre-commit run --all-files`。单独复验开局场景用 `cargo test -p game-core --locked --test opening`。
 
 `new_game(Config::new(7))` 默认采用规则版本 1 与 A 组。座位从 0 开始，牌序从顶到底。可信控制器按需设置 `Config.seed` 与 `Config.opening`，省略种子时自动从操作系统获取，指定开局时以实际分配为准。审计通过 `Game::seed` 和 `Game::opening` 保留两者，跨版本回放应以实际分配为准。策略仅接收自己座位的 `observe` 与 `legal_actions` 结果。
+
+### 从 Windows 干净检出构建 Python 绑定
+
+在上述 Rust 环境安装 x64 CPython 3.12、uv 0.6.10 和 Node.js 22 或 24（Pyright 使用）。仓库根包是 uv 工作区首个成员。以下命令使用锁定的 maturin 构建 PyO3 扩展。每次修改 Rust 或切换工作树后重新执行第一行，避免使用旧扩展。
+
+```powershell
+uv sync --locked --reinstall-package game-python
+uv run --locked python -c "from game_python import new_game; new_game(5)"
+uv run --locked ruff check tests/python game_python.pyi
+uv run --locked ruff format --check tests/python game_python.pyi
+uv run --locked pyright
+uv run --locked pytest
+cargo test --locked -p game-core --test election
+```
+
+用 `uv run --locked python` 启动解释器，按以下示例推进一次 A 组选举。
+
+```python
+from game_python import new_game
+
+game = new_game(5, rules=1, group="A", seed=7)
+president = game.observe(0)["public"]["president"]
+game.step(president, game.legal_actions(president)[0])
+for seat in range(5):
+    view = game.step(seat, {"Vote": "Yes"})
+print(view["public"]["last_government"])
+```
+
+`game` 仅交给可信控制器。策略只接收自己的 `observe(seat)` 和 `legal_actions(seat)` 返回值。行动遵循 Rust serde 枚举表示，例如 `{"Nominate": 1}`。使用原生字典、列表、字符串和非负整数，省略种子或传入 `None` 可自动取种。控制器可通过 `seed()` 和 `opening()` 获取审计输入，用 `new_game(5, opening=...)` 重用实际分配。格式错误抛出 `ValueError("InvalidInput")`，规则错误沿用核心错误名，例如 `ValueError("IllegalAction")`。
+
+Rust 的 `tie_reveals_in_seat_order_rotates_and_leaves_no_trace_of_rejected_inputs` 和 Python 的 `test_tie_reveals_together_in_seat_order` 使用相同的六人开局和首轮平票脚本，各自核对手写预期。pytest 还会通过 Hypothesis 在 5–10 人局比较插入非法行动前后的结果。
