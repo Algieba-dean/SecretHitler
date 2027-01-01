@@ -40,15 +40,20 @@ pub enum Error {
     Opening,
     Seat,
     Entropy,
+    Shuffle,
     IllegalAction,
 }
 
 /// Trusted controller. Give strategies only their observation and legal actions.
+#[derive(Clone)]
 pub struct Game {
+    shuffles: Vec<Vec<Policy>>,
+    supplied_shuffle: Option<Vec<Policy>>,
     seed: u64,
     opening: Opening,
     public: PublicState,
     history: Vec<Vec<Event>>,
+    policies: Policies,
     ballots: Vec<Option<Ballot>>,
 }
 
@@ -80,11 +85,20 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         players: config.players,
         president: opening.president,
         phase: Phase::Nomination,
+        outcome: None,
+        liberal: 0,
+        fascist: 0,
         tracker: 0,
         last_government: None,
     };
     Ok(Game {
+        shuffles: vec![],
+        supplied_shuffle: None,
         seed,
+        policies: Policies {
+            draw: opening.deck.clone(),
+            ..Default::default()
+        },
         opening,
         public,
         ballots: vec![None; config.players as usize],
@@ -153,6 +167,9 @@ impl Game {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicState {
     pub phase: Phase,
+    pub outcome: Option<Outcome>,
+    pub liberal: u8,
+    pub fascist: u8,
     pub tracker: u8,
     pub last_government: Option<Government>,
     pub players: u8,
@@ -161,6 +178,7 @@ pub struct PublicState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
+    pub hand: Vec<Policy>,
     pub history: Vec<Event>,
     pub seat: Seat,
     pub public: PublicState,
@@ -182,6 +200,7 @@ impl Game {
             seat,
             public: self.public.clone(),
             known_roles,
+            hand: self.hand(seat).to_vec(),
             history: self.history[me].clone(),
         })
     }
@@ -190,12 +209,21 @@ impl Game {
 pub enum Action {
     Nominate(Seat),
     Vote(Ballot),
+    Discard(Policy),
 }
 
 impl Game {
     pub fn legal_actions(&self, seat: Seat) -> Result<Vec<Action>, Error> {
         if seat.0 >= self.public.players {
             return Err(Error::Seat);
+        }
+        let hand = self.hand(seat);
+        if !hand.is_empty() {
+            return Ok([Policy::Liberal, Policy::Fascist]
+                .into_iter()
+                .filter(|p| hand.contains(p))
+                .map(Action::Discard)
+                .collect());
         }
         if matches!(self.public.phase, Phase::Voting(_)) {
             if self.ballots[seat.0 as usize].is_some() {
@@ -229,11 +257,20 @@ pub enum Phase {
     Nomination,
     Voting(Seat),
     PresidentDiscard,
+    ChancellorDiscard,
+    Executive(Power),
+    Terminal,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Nominated(Government),
     Voted(Ballot),
+    Hand(Vec<Policy>),
+    Discarded(Policy),
+    Enacted(Policy),
+    Ended(Outcome),
+    Shuffled,
+    NotHitler(Seat),
     Revealed {
         votes: Vec<(Seat, Ballot)>,
         elected: bool,
@@ -259,6 +296,7 @@ impl Game {
                     chancellor,
                 }));
             }
+            Action::Discard(policy) => self.discard(seat, policy),
             Action::Vote(ballot) => {
                 self.ballots[seat.0 as usize] = Some(ballot);
                 self.history[seat.0 as usize].push(Event::Voted(ballot));
@@ -293,7 +331,17 @@ impl Game {
                 president: self.public.president,
                 chancellor,
             });
+            if self.public.fascist >= 3 {
+                if self.opening.roles[chancellor.0 as usize] == Role::Hitler {
+                    self.end(Party::Fascist, Reason::HitlerElected);
+                    return;
+                }
+                self.announce(Event::NotHitler(chancellor));
+            }
             self.public.phase = Phase::PresidentDiscard;
+            self.policies.hand = self.policies.draw.drain(..3).collect();
+            self.history[self.public.president.0 as usize]
+                .push(Event::Hand(self.policies.hand.clone()));
         } else {
             self.public.tracker += 1;
             self.rotate();
@@ -311,5 +359,160 @@ impl PublicState {
     pub fn term_limited(&self, seat: Seat) -> bool {
         self.last_government
             .is_some_and(|g| seat == g.chancellor || (self.players > 5 && seat == g.president))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policies {
+    pub draw: Vec<Policy>,
+    pub hand: Vec<Policy>,
+    pub discarded: Vec<Policy>,
+}
+impl Game {
+    fn hand(&self, seat: Seat) -> &[Policy] {
+        match self.public.phase {
+            Phase::PresidentDiscard if seat == self.public.president => &self.policies.hand,
+            Phase::ChancellorDiscard if seat == self.public.last_government.unwrap().chancellor => {
+                &self.policies.hand
+            }
+            _ => &[],
+        }
+    }
+    fn discard(&mut self, seat: Seat, policy: Policy) {
+        let cards = &mut self.policies;
+        let index = cards.hand.iter().position(|&p| p == policy).unwrap();
+        cards.discarded.push(cards.hand.remove(index));
+        self.history[seat.0 as usize].push(Event::Discarded(policy));
+        if self.public.phase == Phase::PresidentDiscard {
+            self.public.phase = Phase::ChancellorDiscard;
+            // Canonical order prevents signalling through which identical copy was discarded.
+            cards.hand.sort_by_key(|&p| p == Policy::Fascist);
+            let c = self.public.last_government.unwrap().chancellor;
+            self.history[c.0 as usize].push(Event::Hand(cards.hand.clone()));
+        } else {
+            let enacted = cards.hand.pop().unwrap();
+            self.enact(enacted);
+        }
+    }
+    pub fn policies(&self) -> &Policies {
+        &self.policies
+    }
+    fn enact(&mut self, policy: Policy) {
+        self.public.tracker = 0;
+        self.announce(Event::Enacted(policy));
+        match policy {
+            Policy::Liberal => self.public.liberal += 1,
+            Policy::Fascist => self.public.fascist += 1,
+        }
+
+        if self.public.liberal == 5 {
+            self.end(Party::Liberal, Reason::FiveLiberal);
+        } else if self.public.fascist == 6 {
+            self.end(Party::Fascist, Reason::SixFascist);
+        } else {
+            self.replenish();
+            if policy == Policy::Fascist
+                && let Some(power) = self.public.power()
+            {
+                self.public.phase = Phase::Executive(power);
+            } else {
+                self.rotate();
+            }
+        }
+    }
+    fn end(&mut self, winner: Party, reason: Reason) {
+        let outcome = Outcome { winner, reason };
+        self.public.outcome = Some(outcome);
+        self.public.phase = Phase::Terminal;
+        self.announce(Event::Ended(outcome));
+    }
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.public.outcome
+    }
+    pub fn is_terminal(&self) -> bool {
+        self.outcome().is_some()
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Party {
+    Liberal,
+    Fascist,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reason {
+    FiveLiberal,
+    SixFascist,
+    HitlerElected,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub winner: Party,
+    pub reason: Reason,
+}
+
+impl Game {
+    /// Actual top-first shuffle results. Trusted controller only.
+    pub fn shuffles(&self) -> &[Vec<Policy>] {
+        &self.shuffles
+    }
+    /// Replay a step requiring exactly one shuffle, atomically rejecting an
+    /// unexpected shuffle or a deck with the wrong composition.
+    pub fn step_with_shuffle(
+        &mut self,
+        seat: Seat,
+        action: Action,
+        order: Vec<Policy>,
+    ) -> Result<Observation, Error> {
+        let mut trial = self.clone();
+        trial.supplied_shuffle = Some(order);
+        let view = trial.step(seat, action)?;
+        if trial.supplied_shuffle.is_some() {
+            return Err(Error::Shuffle);
+        }
+        *self = trial;
+        Ok(view)
+    }
+    fn replenish(&mut self) {
+        let cards = &mut self.policies;
+        if cards.draw.len() >= 3 {
+            return;
+        }
+        cards.draw.append(&mut cards.discarded);
+        if let Some(order) = self.supplied_shuffle.as_ref() {
+            let blues = |deck: &[Policy]| deck.iter().filter(|&&p| p == Policy::Liberal).count();
+            if order.len() != cards.draw.len() || blues(order) != blues(&cards.draw) {
+                return;
+            }
+            cards.draw = self.supplied_shuffle.take().unwrap();
+        } else {
+            // Domain-separated from opening generation. A recorded shuffle also advances this index.
+            let mut seed = [0; 32];
+            seed[..8].copy_from_slice(&self.seed.to_le_bytes());
+            seed[8..16].copy_from_slice(&(self.shuffles.len() as u64).to_le_bytes());
+            seed[16..23].copy_from_slice(b"shuffle");
+            cards.draw.shuffle(&mut StdRng::from_seed(seed));
+        }
+        self.shuffles.push(cards.draw.clone());
+        self.announce(Event::Shuffled);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Power {
+    Investigate,
+    SpecialElection,
+    Peek,
+    Execute,
+}
+
+impl PublicState {
+    fn power(&self) -> Option<Power> {
+        match (self.players, self.fascist) {
+            (9..=10, 1) | (7..=10, 2) => Some(Power::Investigate),
+            (5..=6, 3) => Some(Power::Peek),
+            (7..=10, 3) => Some(Power::SpecialElection),
+            (_, 4 | 5) => Some(Power::Execute),
+            _ => None,
+        }
     }
 }
