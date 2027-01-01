@@ -2,30 +2,10 @@ use Action::{Nominate, Vote};
 use Ballot::{No, Yes};
 use game_core::*;
 
-fn table(players: u8) -> Game {
-    let mut deck = vec![Policy::Liberal; 6];
-    deck.extend([Policy::Fascist; 11]);
-    let mut roles = vec![Role::Liberal; players as usize];
-    roles[0] = Role::Hitler;
-    roles[1] = Role::Fascist;
-    if players >= 7 {
-        roles[2] = Role::Fascist;
-    }
-    if players >= 9 {
-        roles[3] = Role::Fascist;
-    }
-    new_game(Config {
-        opening: Some(Opening {
-            president: Seat(players - 1),
-            deck,
-            roles,
-        }),
-        seed: Some(7),
-        ..Config::new(players)
-    })
-    .unwrap()
+pub mod common;
+fn table(n: u8) -> Game {
+    new_game(common::setup(n)).unwrap()
 }
-
 #[test]
 fn only_valid_nomination_opens_a_vote_for_everyone() {
     for n in 5..=10 {
