@@ -7,6 +7,8 @@
 - [独立的 Rust 规则引擎与 Python 研究工具](adr/0001-independent-rules-engine.md)
 - [确定性推进、重放与分叉](adr/0002-replay-and-forks.md)
 - [本地实验与对局分析](adr/0003-local-research-data.md)
+- [单局、批量模拟和 Python 绑定的边界](adr/0004-simulation-boundaries.md)
+- [可变状态、显式分叉与随机输入](adr/0005-mutable-state-explicit-forks.md)
 
 ## 模块与工具
 

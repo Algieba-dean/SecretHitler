@@ -7,6 +7,7 @@
 已整理 5–10 人规则、版本差异和验收场景。规则引擎与模型尚未实现。
 
 - [完整规则验收规格](.issues/014.md)
+- [第一阶段开发规格：Rust 规则引擎与 Python 批量模拟、重放和分叉](https://github.com/Algieba-dean/SecretHitler/issues/27)
 - [结构化交流推荐规则](docs/recommended-rules.md)
 - [研究术语表](GLOSSARY.md)
 - [开发与技术栈](docs/engineering.md)
