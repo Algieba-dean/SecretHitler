@@ -9,6 +9,7 @@
 - [完整规则验收规格](.issues/014.md)
 - [结构化交流推荐规则](docs/recommended-rules.md)
 - [研究术语表](GLOSSARY.md)
+- [开发与技术栈](docs/engineering.md)
 
 ## 来源与署名
 
