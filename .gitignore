@@ -1,0 +1,4 @@
+/.codex-attachments/
+/.codex/
+.env
+.env.local
