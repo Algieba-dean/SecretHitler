@@ -36,8 +36,9 @@ uv run --locked pytest tests/python/test_walkthrough.py tests/python/test_parity
 
 ## 规则与设计
 
-- [完整规则验收规格](.issues/014.md)
+- [完整规则验收规格（GitHub #1）](https://github.com/Algieba-dean/SecretHitler/issues/1)
 - [第一阶段开发规格：Rust 规则引擎与 Python 批量模拟、重放和分叉](https://github.com/Algieba-dean/SecretHitler/issues/27)
+- [Python 接口与复盘示例](docs/python-api.md)
 - [阶段一正确性验收报告（A 组）](docs/acceptance-report.md)
 - [Windows Release 性能基线报告](docs/performance-baseline.md)
 - [结构化交流推荐规则](docs/recommended-rules.md)

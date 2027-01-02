@@ -1,9 +1,33 @@
+param(
+    [switch]$VerboseBench
+)
+
 $ErrorActionPreference = 'Stop'
 $Workers = 4
+
 cargo build --locked --release -p game-sim --example working_set
 if ($LASTEXITCODE) { throw 'failed to build working_set' }
-cargo bench --locked -p game-sim --bench acceptance
-if ($LASTEXITCODE) { throw 'failed to run Criterion' }
+
+if ($VerboseBench) {
+    cargo bench --locked -p game-sim --bench acceptance
+    if ($LASTEXITCODE) { throw 'failed to run Criterion' }
+} else {
+    $logDir = 'target/criterion'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $logFile = Join-Path $logDir 'bench.log'
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & cargo bench --locked -p game-sim --bench acceptance *> $logFile
+        $benchExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($benchExit) {
+        Get-Content -Tail 60 $logFile | Write-Output
+        throw "failed to run Criterion (see $logFile)"
+    }
+}
 
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1)
 $os = (Get-CimInstance Win32_OperatingSystem)
@@ -11,16 +35,16 @@ $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 $rustc = (rustc --version)
 $cargo = (cargo --version)
 
-Write-Output "# Environment"
+Write-Output '# Environment'
 Write-Output "- OS: $($os.Caption) ($($os.Version))"
 Write-Output "- CPU: $($cpu.Name) ($($cpu.NumberOfCores) cores / $($cpu.NumberOfLogicalProcessors) logical)"
 Write-Output "- RAM: $ramGb GiB"
 Write-Output "- Rust: $rustc / $cargo"
-Write-Output "- Criterion: sample_size=10, warm_up_time=100ms, measurement_time=500ms, nresamples=10000"
+Write-Output '- Criterion: sample_size=10, warm_up_time=100ms, measurement_time=500ms, nresamples=10000'
 Write-Output "- Batch: 64 games (seeds 31..95, policy_seeds 117..181), workers=1 vs workers=$Workers"
-Write-Output ""
-Write-Output "| n | mode | single (us) | actions (64g) | w1 games/s | w1 actions/s | w4 games/s | w4 actions/s | eff (%) | clone (ns) | fork (ns) | observe (ns) | peak WS (MiB) |"
-Write-Output "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+Write-Output ''
+Write-Output '| n | mode | single (us) | actions (64g) | w1 games/s | w1 actions/s | w4 games/s | w4 actions/s | eff (%) | clone (ns) | fork (ns) | observe (ns) | peak WS (MiB) |'
+Write-Output '|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
 
 foreach ($n in 5..10) {
     foreach ($mode in 'summary','full') {

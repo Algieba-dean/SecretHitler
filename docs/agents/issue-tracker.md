@@ -4,6 +4,7 @@
 每次会话首次发布前运行 `gh repo view --json nameWithOwner`，目标不符时先确认。
 通过 `gh issue create` 发布，`gh issue view <n> --comments` 读取讨论，
 `gh issue list` 筛选，`gh issue edit` 更新标签。关闭前用 `gh issue comment` 记录结论。
+在 Windows PowerShell 5.1 中传递含反引号的多行评论时，使用单引号 here-string（`@' ... '@`）或 `--body-file`，避免反引号被解析为转义符。
 本地 `.issues` 的旧编号不能直接当作 GitHub 编号。迁移前先查重。
 
 **PRs as a request surface: no.**

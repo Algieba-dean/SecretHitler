@@ -1,51 +1,15 @@
 repos:
   - repo: local
     hooks:
-      - id: fmt
-        name: Rust formatting
+      - id: check-core
+        name: Rust core checks
         language: system
-        entry: cargo fmt --all --check
+        entry: powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -CoreOnly
         pass_filenames: false
-        files: '(^Cargo\.|^crates/)'
-      - id: clippy
-        name: Rust workspace lint
+        files: '(^Cargo\.|^crates/game-core/)'
+      - id: check-workspace
+        name: Workspace build, lint, typecheck, and tests
         language: system
-        entry: cargo clippy --workspace --locked --all-targets -- -D warnings
+        entry: powershell -ExecutionPolicy Bypass -File scripts/check.ps1
         pass_filenames: false
-        files: '(^Cargo\.|^crates/)'
-      - id: core-tests
-        name: Rust workspace tests
-        language: system
-        entry: cargo test --workspace --locked
-        pass_filenames: false
-        files: '(^Cargo\.|^crates/)'
-      - id: python-build
-        name: Build Python bindings
-        language: system
-        entry: uv sync --locked --reinstall-package game-python
-        pass_filenames: false
-        files: &python_inputs '(^Cargo\.|^crates/|^pyproject\.toml|^uv\.lock|\.pyi?$)'
-      - id: ruff
-        name: Python lint
-        language: system
-        entry: uv run --locked ruff check tests/python game_python.pyi examples
-        pass_filenames: false
-        files: *python_inputs
-      - id: ruff-format
-        name: Python format
-        language: system
-        entry: uv run --locked ruff format --check tests/python game_python.pyi examples
-        pass_filenames: false
-        files: *python_inputs
-      - id: pyright
-        name: Python type checking
-        language: system
-        entry: uv run --locked pyright
-        pass_filenames: false
-        files: *python_inputs
-      - id: pytest
-        name: Python tests
-        language: system
-        entry: uv run --locked pytest
-        pass_filenames: false
-        files: *python_inputs
+        files: '(^Cargo\.|^crates/|^pyproject\.toml|^uv\.lock|\.pyi?$|^scripts/check\.ps1$)'
