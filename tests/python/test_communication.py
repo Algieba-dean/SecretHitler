@@ -4,7 +4,7 @@ from typing import Any, cast
 
 import pytest
 
-from game_python import new_game
+from game_python import load_record, new_game
 
 
 def _protocol(
@@ -270,9 +270,9 @@ def test_group_b_nomination_window_and_public_id_parity() -> None:
     assert disc_next["subphase"] == "ChooseDirection"
     assert disc_next["round"] == 1
 
-    # Group B record() rejects instead of emitting a corrupt Group A version: 1 record
-    with pytest.raises(ValueError, match="group B replay not supported"):
-        g.record()
+    # Group B emits a version: 2 record that replays cleanly
+    replayed = load_record(g.record()).at(g.position())
+    assert replayed.observe(0) == g.observe(0)
 
 
 def test_group_b_voting_window_rounds_and_zero_leakage() -> None:
