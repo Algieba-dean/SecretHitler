@@ -104,6 +104,16 @@ def test_foreign_types_never_become_valid_inputs():
     game.step(seat, {"Nominate": target})
     with pytest.raises(ValueError):
         game.step(seat, {"Vote": {"Yes": None}})
+    from game_python import load_record, run_batch
+
+    with pytest.raises(ValueError, match="^InvalidInput$"):
+        load_record(Name(game.record()))
+    with pytest.raises(ValueError, match="^InvalidInput$"):
+        run_batch(players=5, games=1, mode=Name("summary"))
+    with pytest.raises(ValueError, match="^InvalidInput$"):
+        run_batch({"a": {Name("players"): 5}})
+    with pytest.raises(ValueError, match="^InvalidInput$"):
+        run_batch(Data(a={"players": 5}))
 
 
 @given(players=st.integers(5, 10), seed=st.integers(0, 2**64 - 1))
@@ -198,9 +208,9 @@ def test_snapshot_restores_hand_and_shuffle_for_independent_controllers():
     assert game.shuffles() == other.shuffles()
     for seat in range(5):
         assert game.observe(seat) == other.observe(seat)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="snapshot position 39"):
         restore(checkpoint | {"version": 2})
     checkpoint["game"]["policies"]["hand"] = []
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="snapshot position 39"):
         restore(checkpoint)
     assert game.position() == 40

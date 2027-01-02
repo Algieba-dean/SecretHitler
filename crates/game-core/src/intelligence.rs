@@ -15,6 +15,7 @@ impl Game {
             .map(Seat)
             .filter(|&s| {
                 s != self.public.president
+                    && !self.public.executed.contains(&s)
                     && !self.history[self.public.president.0 as usize]
                         .contains(&Event::Investigated(s))
             })

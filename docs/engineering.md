@@ -50,8 +50,8 @@ cargo clippy -p game-core --locked --all-targets -- -D warnings
 ```powershell
 uv sync --locked --reinstall-package game-python
 uv run --locked python -c "from game_python import new_game; new_game(5)"
-uv run --locked ruff check tests/python game_python.pyi
-uv run --locked ruff format --check tests/python game_python.pyi
+uv run --locked ruff check tests/python game_python.pyi examples
+uv run --locked ruff format --check tests/python game_python.pyi examples
 uv run --locked pyright
 uv run --locked pytest
 cargo test --locked -p game-core --test election

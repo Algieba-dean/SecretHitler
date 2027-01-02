@@ -107,7 +107,8 @@ fn new_game(
 }
 #[pyfunction]
 fn restore(snapshot: &Bound<'_, PyAny>) -> PyResult<Controller> {
-    let checked = serde_json::from_value(data(snapshot, 32)?).map_err(|_| invalid())?;
+    let checked = serde_json::from_value(data(snapshot, 32)?)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(Controller(Game::restore(&checked)))
 }
 
@@ -201,8 +202,13 @@ fn replay_error(e: game_core::ReplayError) -> PyErr {
 struct Replay(game_core::Replay);
 
 #[pyfunction]
-fn load_record(text: &str) -> PyResult<Replay> {
-    game_core::Replay::load(text)
+fn load_record(text: &Bound<'_, PyAny>) -> PyResult<Replay> {
+    let raw = text
+        .cast_exact::<PyString>()
+        .map_err(|_| invalid())?
+        .extract::<String>()
+        .map_err(|_| invalid())?;
+    game_core::Replay::load(&raw)
         .map(Replay)
         .map_err(replay_error)
 }
@@ -239,42 +245,46 @@ fn game_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 fn batch_task(id: String, raw: &Bound<'_, PyAny>) -> PyResult<game_sim::Task> {
-    let options = raw.cast_exact::<PyDict>().map_err(|_| invalid())?.copy()?;
-    let players = options.get_item("players")?.ok_or_else(invalid)?;
-    options.del_item("players")?;
-    let policy = options.get_item("policy_seed")?;
-    let steps = options.get_item("max_steps")?;
-    if policy.is_some() {
-        options.del_item("policy_seed")?;
-    }
-    if steps.is_some() {
-        options.del_item("max_steps")?;
+    let dict = raw.cast_exact::<PyDict>().map_err(|_| invalid())?;
+    let mut fields = match data(dict, 16)? {
+        Value::Object(map) => map,
+        _ => return Err(invalid()),
+    };
+    let players = fields.remove("players").ok_or_else(invalid)?;
+    let policy_seed = match fields.remove("policy_seed") {
+        Some(v) => decode(v)?,
+        None => None,
+    };
+    let max_steps = match fields.remove("max_steps") {
+        Some(v) => decode::<Option<usize>>(v)?.unwrap_or(game_sim::DEFAULT_MAX_STEPS),
+        None => game_sim::DEFAULT_MAX_STEPS,
+    };
+    let mut config = serde_json::to_value(Config::new(decode(players)?)).map_err(|_| invalid())?;
+    for (key, value) in fields {
+        config[key] = value;
     }
     Ok(game_sim::Task {
         id,
-        config: configuration(&players, Some(&options))?,
-        policy_seed: policy.as_ref().map(input).transpose()?.flatten(),
-        max_steps: steps
-            .as_ref()
-            .map(input)
-            .transpose()?
-            .flatten()
-            .unwrap_or(game_sim::DEFAULT_MAX_STEPS),
+        config: decode(config)?,
+        policy_seed,
+        max_steps,
     })
 }
 
 #[pyfunction]
-#[pyo3(signature=(tasks=None, *, players=None, games=None, workers=None, mode="summary"))]
+#[pyo3(signature=(tasks=None, *, players=None, games=None, workers=None, **options))]
 fn run_batch(
     py: Python<'_>,
-    tasks: Option<&Bound<'_, PyDict>>,
+    tasks: Option<&Bound<'_, PyAny>>,
     players: Option<&Bound<'_, PyAny>>,
     games: Option<&Bound<'_, PyAny>>,
     workers: Option<&Bound<'_, PyAny>>,
-    mode: &str,
+    options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let jobs = match (tasks, players, games) {
         (Some(tasks), None, None) => tasks
+            .cast_exact::<PyDict>()
+            .map_err(|_| invalid())?
             .iter()
             .map(|(id, raw)| batch_task(input(&id)?, &raw))
             .collect::<PyResult<Vec<_>>>()?,
@@ -293,7 +303,24 @@ fn run_batch(
         _ => return Err(invalid()),
     };
     let workers = workers.map(input).transpose()?.unwrap_or(1);
-    let mode = match mode {
+    let mode_str = match options {
+        None => "summary".to_string(),
+        Some(opts) => {
+            let Value::Object(mut fields) = data(opts, 4)? else {
+                return Err(invalid());
+            };
+            let mode = match fields.remove("mode") {
+                Some(Value::String(s)) => s,
+                None => "summary".to_string(),
+                _ => return Err(invalid()),
+            };
+            if !fields.is_empty() {
+                return Err(invalid());
+            }
+            mode
+        }
+    };
+    let mode = match mode_str.as_str() {
         "summary" => game_sim::RecordMode::Summary,
         "full" => game_sim::RecordMode::Full,
         _ => return Err(invalid()),
@@ -315,10 +342,11 @@ fn run_random(
 ) -> PyResult<(Controller, u64, Py<PyAny>)> {
     let run = game_sim::run_random(
         configuration(players, options)?,
-        policy_seed.map(input).transpose()?,
+        policy_seed.map(input).transpose()?.flatten(),
         max_steps
             .map(input)
             .transpose()?
+            .flatten()
             .unwrap_or(game_sim::DEFAULT_MAX_STEPS),
     )
     .map_err(error)?;

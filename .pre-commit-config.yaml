@@ -4,21 +4,21 @@ repos:
       - id: fmt
         name: Rust formatting
         language: system
-        entry: cargo fmt -p game-core --check
+        entry: cargo fmt --all --check
         pass_filenames: false
-        files: '(^Cargo\.|^crates/game-core/)'
+        files: '(^Cargo\.|^crates/)'
       - id: clippy
-        name: Rust core lint
+        name: Rust workspace lint
         language: system
-        entry: cargo clippy -p game-core --locked --all-targets -- -D warnings
+        entry: cargo clippy --workspace --locked --all-targets -- -D warnings
         pass_filenames: false
-        files: '(^Cargo\.|^crates/game-core/)'
+        files: '(^Cargo\.|^crates/)'
       - id: core-tests
-        name: Rust core tests
+        name: Rust workspace tests
         language: system
-        entry: cargo test -p game-core --locked
+        entry: cargo test --workspace --locked
         pass_filenames: false
-        files: '(^Cargo\.|^crates/game-core/)'
+        files: '(^Cargo\.|^crates/)'
       - id: python-build
         name: Build Python bindings
         language: system
@@ -28,7 +28,13 @@ repos:
       - id: ruff
         name: Python lint
         language: system
-        entry: uv run --locked ruff check tests/python game_python.pyi
+        entry: uv run --locked ruff check tests/python game_python.pyi examples
+        pass_filenames: false
+        files: *python_inputs
+      - id: ruff-format
+        name: Python format
+        language: system
+        entry: uv run --locked ruff format --check tests/python game_python.pyi examples
         pass_filenames: false
         files: *python_inputs
       - id: pyright

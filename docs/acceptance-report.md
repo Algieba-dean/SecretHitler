@@ -8,7 +8,7 @@
 - **实验组**：`group = "A"`（无交流组）
 - **支持人数**：5、6、7、8、9、10 人
 - **平台**：Microsoft Windows 11 专业版 (10.0.22631)，x64 CPython 3.12.8，`rustc 1.100.1`，`cargo 1.100.1`，`uv 0.6.10`
-- **基线提交**：`d5f2647`（`spec27/integration`，含 #28–#41）+ #42 验收矩阵与基准
+- **基线提交**：`spec27/integration`（含 #28–#42 及双轴 Code Review 修复）
 - **留待后续**：**B 组**（结构化公开交流、发言调度与虚假声明）由 [#17](https://github.com/Algieba-dean/SecretHitler/issues/17) 实施；[#1](https://github.com/Algieba-dean/SecretHitler/issues/1) 在 B 组完成跨组回归前保持开放。未实现强化学习训练、神经网络、数据库或前端。
 
 ## 自动化验证结果
@@ -21,8 +21,8 @@
 | Python 扩展构建 | `uv sync --locked --reinstall-package game-python` | 通过（PyO3 + maturin 1.9.6 锁定构建） |
 | Python 静态检查 | `uv run --locked ruff check tests/python game_python.pyi examples` | 通过（All checks passed） |
 | Python 格式检查 | `uv run --locked ruff format --check tests/python game_python.pyi examples` | 通过（14 files already formatted） |
-| Python 类型检查 | `uv run --locked pyright` | 通过（0 errors, 0 warnings） |
-| Python 黑盒验收与属性测试 | `uv run --locked pytest` | **98 通过，0 失败**（含 `test_matrix.py` 55 项与 Hypothesis 非法行动隔离） |
+| Python 类型检查 | `uv run --locked pyright` | 通过（0 errors, 0 warnings，含 `tests/python` 与 `examples`） |
+| Python 黑盒验收与属性测试 | `uv run --locked pytest` | **99 通过，0 失败**（含 `test_matrix.py` 55 项与 Hypothesis 非法行动隔离） |
 | 批量与复盘端到端演示 | `uv run --locked python examples/batch.py` 及 `examples/replay.py play/view/fork` | 通过 |
 
 ## 5–10 人 A 组规则验收矩阵（对照 #1）

@@ -38,3 +38,10 @@ Path(sys.argv[1]).write_text(json.dumps(failure), encoding="utf-8")
     )
     assert anomaly is None and game.is_terminal() and policy == 19
     assert load_record(game.record()).at(35).record() == prefix.record()
+
+
+def test_run_random_accepts_explicit_none_max_steps_and_policy_seed() -> None:
+    from game_python import run_random
+
+    game, policy, anomaly = run_random(5, seed=7, policy_seed=None, max_steps=None)
+    assert anomaly is None and game.is_terminal() and isinstance(policy, int)

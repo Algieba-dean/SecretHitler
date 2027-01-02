@@ -71,9 +71,10 @@ impl<'de> Deserialize<'de> for Snapshot {
         let inputs = Inputs::deserialize(&wire).map_err(D::Error::custom)?;
         let prefix = inputs.game;
         if inputs.version != VERSION || inputs.position != prefix.actions.len() {
-            return Err(D::Error::custom(
-                "incompatible snapshot version or position",
-            ));
+            return Err(D::Error::custom(format!(
+                "snapshot position {}: incompatible snapshot version or position",
+                inputs.position
+            )));
         }
         let mut game = new_game(Config {
             players: prefix
@@ -87,17 +88,21 @@ impl<'de> Deserialize<'de> for Snapshot {
             opening: Some(prefix.opening),
             seed: Some(prefix.seed),
         })
-        .map_err(|_| D::Error::custom("invalid snapshot configuration"))?;
+        .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
         let mut orders = prefix.shuffles.into_iter();
-        for (seat, action) in prefix.actions {
+        for (idx, (seat, action)) in prefix.actions.into_iter().enumerate() {
+            let pos = idx + 1;
             // Supply only actual recorded outcomes on demand. A short or invalid
             // shuffle list must never fall back to seeded random generation.
             game.supplied_shuffle
                 .get_or_insert_with(|| orders.next().unwrap_or_default());
-            game.step(seat, action)
-                .map_err(|_| D::Error::custom("invalid snapshot action"))?;
+            game.step(seat, action).map_err(|_| {
+                D::Error::custom(format!("snapshot position {pos}: invalid action"))
+            })?;
             if game.invalid_shuffle {
-                return Err(D::Error::custom("missing or invalid snapshot shuffle"));
+                return Err(D::Error::custom(format!(
+                    "snapshot position {pos}: missing or invalid shuffle"
+                )));
             }
         }
         game.supplied_shuffle = None;
@@ -109,7 +114,10 @@ impl<'de> Deserialize<'de> for Snapshot {
             game,
         };
         if serde_json::to_value(&snapshot).map_err(D::Error::custom)? != wire {
-            return Err(D::Error::custom("inconsistent snapshot state"));
+            return Err(D::Error::custom(format!(
+                "snapshot position {}: inconsistent snapshot state",
+                inputs.position
+            )));
         }
         Ok(snapshot)
     }

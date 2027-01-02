@@ -270,7 +270,7 @@ impl Game {
         {
             return Ok((0..self.public.players)
                 .map(Seat)
-                .filter(|&target| target != seat)
+                .filter(|&target| target != seat && !self.public.executed.contains(&target))
                 .map(Action::SpecialElection)
                 .collect());
         }
