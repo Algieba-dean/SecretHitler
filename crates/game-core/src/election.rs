@@ -37,6 +37,7 @@ impl Game {
             self.policies.hand = self.policies.draw.drain(..3).collect();
             self.history[self.public.president.0 as usize]
                 .push(Event::Hand(self.policies.hand.clone()));
+            self.enter_legislation_spectator_window();
             Ok(())
         } else {
             self.advance_tracker(shuffles)

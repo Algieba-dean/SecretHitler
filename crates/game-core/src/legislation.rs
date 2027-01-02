@@ -1,4 +1,7 @@
-use crate::{Error, Event, Game, Outcome, Party, Phase, Policy, Power, PublicState, Reason, Seat};
+use crate::{
+    DiscussionSubphase, Error, Event, Game, Outcome, Party, Phase, Policy, Power, PublicState,
+    Reason, Seat,
+};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 pub(crate) enum Enactment {
@@ -21,6 +24,14 @@ impl Game {
     }
 
     pub(crate) fn hand(&self, seat: Seat) -> &[Policy] {
+        if self
+            .public
+            .discussion
+            .as_ref()
+            .is_some_and(|d| d.subphase == DiscussionSubphase::Claim)
+        {
+            return &[];
+        }
         match self.public.phase {
             Phase::PresidentDiscard if seat == self.public.president => &self.policies.hand,
             Phase::ChancellorDiscard | Phase::VetoResponse | Phase::ForcedDiscard
@@ -77,11 +88,16 @@ impl Game {
             return Ok(());
         }
         self.replenish(shuffles)?;
-        if matches!(source, Enactment::Legislature)
-            && policy == Policy::Fascist
-            && let Some(power) = self.public.power()
+        let pending_power = if matches!(source, Enactment::Legislature) && policy == Policy::Fascist
         {
-            self.public.phase = Phase::Executive(power);
+            self.public.power()
+        } else {
+            None
+        };
+        if matches!(source, Enactment::Legislature) && self.comm.is_some() {
+            self.enter_claim_window(pending_power);
+        } else if let Some(power) = pending_power {
+            self.enter_executive_power(power);
         } else {
             self.rotate();
         }

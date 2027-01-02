@@ -1,4 +1,4 @@
-use crate::{Action, Ballot, Error, Event, Game, Phase, Seat, legislation::ShuffleSource};
+use crate::{Action, Ballot, Error, Event, Game, Phase, Power, Seat, legislation::ShuffleSource};
 use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -171,11 +171,19 @@ pub(crate) enum RoundVoteDecision {
     Wait,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SpeakContext {
+    Round,
+    LegislationSpectator,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CommunicationState {
     pub(crate) protocol: Protocol,
     pub(crate) queue: Vec<Seat>,
     pub(crate) round_vote_decisions: Vec<Option<RoundVoteDecision>>,
+    pub(crate) speak_context: SpeakContext,
+    pub(crate) pending_power: Option<Power>,
 }
 
 impl CommunicationState {
@@ -184,6 +192,8 @@ impl CommunicationState {
             protocol,
             queue: Vec::new(),
             round_vote_decisions: vec![None; players as usize],
+            speak_context: SpeakContext::Round,
+            pending_power: None,
         }
     }
 }
@@ -208,6 +218,19 @@ fn build_speaker_queue(
         }
     }
     order
+}
+
+fn build_spectator_queue(
+    players: u8,
+    executed: &[Seat],
+    president: Seat,
+    chancellor: Seat,
+    direction: Direction,
+) -> Vec<Seat> {
+    build_speaker_queue(players, executed, president, direction)
+        .into_iter()
+        .filter(|&seat| seat != president && seat != chancellor)
+        .collect()
 }
 
 impl Game {
@@ -310,7 +333,10 @@ impl Game {
         let d = self.public.discussion.as_ref()?;
         if self.public.phase == Phase::Terminal
             || self.public.executed.contains(&seat)
-            || d.subphase != DiscussionSubphase::Speak
+            || !matches!(
+                d.subphase,
+                DiscussionSubphase::Speak | DiscussionSubphase::Claim
+            )
             || d.speaker != Some(seat)
         {
             return None;
@@ -389,6 +415,133 @@ impl Game {
         }
     }
 
+    pub(crate) fn executive_legal_actions(
+        &self,
+        seat: Seat,
+        is_president: bool,
+        power: Power,
+    ) -> Vec<Action> {
+        if !is_president {
+            return vec![];
+        }
+        let power_actions = || match power {
+            Power::Investigate => self.investigation_targets(),
+            Power::Peek => vec![Action::Peek],
+            Power::SpecialElection => self
+                .living_others(seat)
+                .map(Action::SpecialElection)
+                .collect(),
+            Power::Execute => self.living_others(seat).map(Action::Execute).collect(),
+        };
+        let Some(d) = &self.public.discussion else {
+            return power_actions();
+        };
+        match d.subphase {
+            DiscussionSubphase::ChooseDirection => vec![
+                Action::ChooseDirection(Direction::Clockwise),
+                Action::ChooseDirection(Direction::CounterClockwise),
+            ],
+            DiscussionSubphase::Speak | DiscussionSubphase::Claim => vec![],
+            DiscussionSubphase::ActOrWait => {
+                let mut actions = power_actions();
+                if power != Power::Peek && d.round < d.max_rounds {
+                    actions.push(Action::Wait);
+                }
+                actions
+            }
+        }
+    }
+
+    pub(crate) fn enter_executive_power(&mut self, power: Power) {
+        self.public.phase = Phase::Executive(power);
+        if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
+            comm.queue.clear();
+            comm.round_vote_decisions.fill(None);
+            comm.pending_power = None;
+            comm.speak_context = SpeakContext::Round;
+            d.direction = None;
+            d.speaker = None;
+            d.claim_role = None;
+            if power == Power::Peek {
+                d.subphase = DiscussionSubphase::ActOrWait;
+                d.round = 0;
+                d.max_rounds = 0;
+            } else {
+                d.subphase = DiscussionSubphase::ChooseDirection;
+                d.round = 1;
+                d.max_rounds = comm.protocol.executive_rounds;
+            }
+        }
+    }
+
+    pub(crate) fn legislation_action_or_empty(&self, actions: Vec<Action>) -> Vec<Action> {
+        match &self.public.discussion {
+            None => actions,
+            Some(d) if d.subphase == DiscussionSubphase::ActOrWait => actions,
+            Some(_) => vec![],
+        }
+    }
+
+    pub(crate) fn enter_legislation_spectator_window(&mut self) {
+        let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) else {
+            return;
+        };
+        let rounds = comm.protocol.legislation_spectator_rounds;
+        let gov = self
+            .public
+            .last_government
+            .expect("legislation has elected government");
+        let direction = d.direction.expect("voting direction preserved");
+        let mut queue = if rounds == 0 {
+            Vec::new()
+        } else {
+            build_spectator_queue(
+                self.public.players,
+                &self.public.executed,
+                gov.president,
+                gov.chancellor,
+                direction,
+            )
+        };
+        comm.round_vote_decisions.fill(None);
+        d.claim_role = None;
+        if queue.is_empty() {
+            d.subphase = DiscussionSubphase::ActOrWait;
+            d.round = 0;
+            d.max_rounds = 0;
+            d.speaker = None;
+            comm.queue.clear();
+            comm.speak_context = SpeakContext::Round;
+        } else {
+            d.subphase = DiscussionSubphase::Speak;
+            d.round = 1;
+            d.max_rounds = rounds;
+            d.speaker = Some(queue.remove(0));
+            comm.queue = queue;
+            comm.speak_context = SpeakContext::LegislationSpectator;
+        }
+    }
+
+    pub(crate) fn enter_claim_window(&mut self, pending_power: Option<Power>) {
+        let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) else {
+            return;
+        };
+        let gov = self
+            .public
+            .last_government
+            .expect("normal legislation has elected government");
+        d.legislation_id += 1;
+        d.subphase = DiscussionSubphase::Claim;
+        d.round = 1;
+        d.max_rounds = 1;
+        d.speaker = Some(gov.chancellor);
+        d.claim_role = Some(ClaimRole::Chancellor);
+        comm.queue = vec![gov.president];
+        comm.round_vote_decisions.fill(None);
+        comm.speak_context = SpeakContext::Round;
+        comm.pending_power = pending_power;
+    }
+
     pub(crate) fn speak(&mut self, seat: Seat, speech: Speech) {
         let (public_id, election) = {
             let d = self.public.discussion.as_ref().expect("group B discussion");
@@ -400,12 +553,60 @@ impl Game {
             election,
             speech,
         });
-        if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
-            if comm.queue.is_empty() {
-                d.speaker = None;
-                d.subphase = DiscussionSubphase::ActOrWait;
+        let claim_done =
+            if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
+                if d.subphase == DiscussionSubphase::Claim {
+                    if !comm.queue.is_empty() {
+                        d.speaker = Some(comm.queue.remove(0));
+                        d.claim_role = Some(ClaimRole::President);
+                        None
+                    } else {
+                        d.speaker = None;
+                        d.claim_role = None;
+                        Some(comm.pending_power.take())
+                    }
+                } else if !comm.queue.is_empty() {
+                    d.speaker = Some(comm.queue.remove(0));
+                    None
+                } else if comm.speak_context == SpeakContext::LegislationSpectator
+                    && d.round < d.max_rounds
+                {
+                    let direction = d.direction.expect("voting direction preserved");
+                    let gov = self
+                        .public
+                        .last_government
+                        .expect("legislation has elected government");
+                    let mut next_queue = build_spectator_queue(
+                        self.public.players,
+                        &self.public.executed,
+                        gov.president,
+                        gov.chancellor,
+                        direction,
+                    );
+                    if next_queue.is_empty() {
+                        d.speaker = None;
+                        d.subphase = DiscussionSubphase::ActOrWait;
+                        comm.speak_context = SpeakContext::Round;
+                    } else {
+                        d.round += 1;
+                        d.speaker = Some(next_queue.remove(0));
+                        comm.queue = next_queue;
+                    }
+                    None
+                } else {
+                    d.speaker = None;
+                    d.subphase = DiscussionSubphase::ActOrWait;
+                    comm.speak_context = SpeakContext::Round;
+                    None
+                }
             } else {
-                d.speaker = Some(comm.queue.remove(0));
+                None
+            };
+        if let Some(pending_power) = claim_done {
+            if let Some(power) = pending_power {
+                self.enter_executive_power(power);
+            } else {
+                self.rotate();
             }
         }
     }
@@ -421,6 +622,7 @@ impl Game {
             d.claim_role = None;
             comm.queue.clear();
             comm.round_vote_decisions.fill(None);
+            comm.speak_context = SpeakContext::Round;
         }
     }
 
@@ -434,6 +636,7 @@ impl Game {
             d.claim_role = None;
             comm.queue.clear();
             comm.round_vote_decisions.fill(None);
+            comm.speak_context = SpeakContext::Round;
         }
     }
 
@@ -441,9 +644,10 @@ impl Game {
         if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
             comm.queue.clear();
             comm.round_vote_decisions.fill(None);
+            comm.pending_power = None;
+            comm.speak_context = SpeakContext::Round;
             d.speaker = None;
             d.claim_role = None;
-            d.legislation_id += 1;
         }
     }
 
@@ -451,6 +655,9 @@ impl Game {
         if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
             comm.queue.clear();
             comm.round_vote_decisions.fill(None);
+            comm.pending_power = None;
+            comm.speak_context = SpeakContext::Round;
+            d.subphase = DiscussionSubphase::ActOrWait;
             d.direction = None;
             d.speaker = None;
             d.claim_role = None;

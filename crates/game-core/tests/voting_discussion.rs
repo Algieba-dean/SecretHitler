@@ -193,10 +193,11 @@ fn voting_window_direction_reuse_all_living_speak_and_simultaneous_reveal() {
     assert_eq!(g.public().phase, Phase::PresidentDiscard);
     let d = g.public().discussion.as_ref().unwrap();
     assert_eq!(d.public_id, id_before_reveal + 1);
-    assert_eq!(d.legislation_id, 1);
+    assert_eq!(d.legislation_id, 0);
     assert_eq!(d.election, 1);
     assert_eq!(d.direction, Some(Direction::CounterClockwise));
-    assert_eq!(d.speaker, None);
+    assert_eq!(d.subphase, DiscussionSubphase::Speak);
+    assert_eq!(d.speaker, Some(Seat(0)));
     assert_eq!(d.claim_role, None);
     assert_eq!(
         obs.history
@@ -312,6 +313,12 @@ fn voting_executed_players_skipped_in_speak_and_act_or_wait() {
         for s in (0..5).map(Seat) {
             g.step(s, Action::Vote(Ballot::Yes)).unwrap();
         }
+        let specs: Vec<Seat> = order
+            .iter()
+            .copied()
+            .filter(|&s| s != p && s != c)
+            .collect();
+        speak_all(&mut g, &specs);
         g.step(
             p,
             Action::Discard(if round == 3 {
@@ -322,10 +329,15 @@ fn voting_executed_players_skipped_in_speak_and_act_or_wait() {
         )
         .unwrap();
         g.step(c, Action::Discard(Policy::Fascist)).unwrap();
+        g.step(c, Action::Speak(silence())).unwrap();
+        g.step(p, Action::Speak(silence())).unwrap();
         if round == 2 {
             g.step(p, Action::Peek).unwrap();
         }
         if round == 3 {
+            g.step(p, Action::ChooseDirection(Direction::Clockwise))
+                .unwrap();
+            speak_all(&mut g, &order);
             g.step(p, Action::Execute(Seat(2))).unwrap();
         }
     }

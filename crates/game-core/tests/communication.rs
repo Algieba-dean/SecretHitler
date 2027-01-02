@@ -386,16 +386,19 @@ fn public_id_never_advances_on_private_events_and_counters_advance_on_public_tra
             id_before_vote
         );
     }
-    // Final vote reveals all votes publicly -> increments public_id by 1 and starts legislation_id 1
+    // Final vote reveals all votes publicly -> increments public_id by 1; legislation_id advances on enactment
     g.step(Seat(4), Action::Vote(Ballot::Yes)).unwrap();
     assert_eq!(g.public().phase, Phase::PresidentDiscard);
     let d = g.public().discussion.as_ref().unwrap();
     assert_eq!(d.public_id, id_before_vote + 1);
-    assert_eq!(d.legislation_id, 1);
+    assert_eq!(d.legislation_id, 0);
     assert_eq!(d.election, 1);
 
+    // Spectator discussion round reuses voting direction (Clockwise: 2, 3, 4)
+    speak_round(&mut g, &[Seat(2), Seat(3), Seat(4)], silence());
+
     // President discard pushes private Discarded & Hand; public_id MUST NOT change
-    let id_before_discard = d.public_id;
+    let id_before_discard = g.public().discussion.as_ref().unwrap().public_id;
     g.step(Seat(0), Action::Discard(Policy::Liberal)).unwrap();
     assert_eq!(g.public().phase, Phase::ChancellorDiscard);
     assert_eq!(
@@ -403,11 +406,22 @@ fn public_id_never_advances_on_private_events_and_counters_advance_on_public_tra
         id_before_discard
     );
 
-    // Chancellor discard enacts publicly (Enacted) and rotates to election 2
+    // Chancellor discard enacts publicly (Enacted), advances legislation_id, and opens Claim
     g.step(Seat(1), Action::Discard(Policy::Liberal)).unwrap();
-    assert_eq!(g.public().phase, Phase::Nomination);
     let d = g.public().discussion.as_ref().unwrap();
     assert_eq!(d.public_id, id_before_discard + 1);
+    assert_eq!(d.election, 1);
+    assert_eq!(d.legislation_id, 1);
+    assert_eq!(d.subphase, DiscussionSubphase::Claim);
+    assert_eq!(d.claim_role, Some(ClaimRole::Chancellor));
+    assert_eq!(d.speaker, Some(Seat(1)));
+
+    // Ordered claiming: Chancellor then President -> rotates to election 2
+    g.step(Seat(1), Action::Speak(silence())).unwrap();
+    g.step(Seat(0), Action::Speak(silence())).unwrap();
+    assert_eq!(g.public().phase, Phase::Nomination);
+    let d = g.public().discussion.as_ref().unwrap();
+    assert_eq!(d.public_id, id_before_discard + 3);
     assert_eq!(d.election, 2);
     assert_eq!(d.legislation_id, 1);
     assert_eq!(d.subphase, DiscussionSubphase::ChooseDirection);
@@ -466,6 +480,12 @@ fn executed_players_are_skipped_in_speaker_queue() {
         for s in (0..5).map(Seat) {
             g.step(s, Action::Vote(Ballot::Yes)).unwrap();
         }
+        let specs: Vec<Seat> = order
+            .iter()
+            .copied()
+            .filter(|&s| s != p && s != c)
+            .collect();
+        speak_round(&mut g, &specs, silence());
         g.step(
             p,
             Action::Discard(if round == 3 {
@@ -476,6 +496,9 @@ fn executed_players_are_skipped_in_speaker_queue() {
         )
         .unwrap();
         g.step(c, Action::Discard(Policy::Fascist)).unwrap();
+        // Ordered claiming: Chancellor then President
+        g.step(c, Action::Speak(silence())).unwrap();
+        g.step(p, Action::Speak(silence())).unwrap();
         if round == 2 {
             assert_eq!(g.public().phase, Phase::Executive(Power::Peek));
             let id_before_peek = g.public().discussion.as_ref().unwrap().public_id;
@@ -488,6 +511,9 @@ fn executed_players_are_skipped_in_speaker_queue() {
         }
         if round == 3 {
             assert_eq!(g.public().phase, Phase::Executive(Power::Execute));
+            g.step(p, Action::ChooseDirection(Direction::Clockwise))
+                .unwrap();
+            speak_round(&mut g, &order, silence());
             g.step(p, Action::Execute(Seat(2))).unwrap();
         }
     }
@@ -536,10 +562,21 @@ fn party_revealed_does_not_advance_public_id() {
         for s in (0..7).map(Seat) {
             g.step(s, Action::Vote(Ballot::Yes)).unwrap();
         }
+        let specs: Vec<Seat> = order
+            .iter()
+            .copied()
+            .filter(|&s| s != p && s != c)
+            .collect();
+        speak_round(&mut g, &specs, silence());
         g.step(p, Action::Discard(Policy::Fascist)).unwrap();
         g.step(c, Action::Discard(Policy::Fascist)).unwrap();
+        g.step(c, Action::Speak(silence())).unwrap();
+        g.step(p, Action::Speak(silence())).unwrap();
         if round == 1 {
             assert_eq!(g.public().phase, Phase::Executive(Power::Investigate));
+            g.step(p, Action::ChooseDirection(Direction::Clockwise))
+                .unwrap();
+            speak_round(&mut g, &order, silence());
             let id_before = g.public().discussion.as_ref().unwrap().public_id;
             let obs = g.step(p, Action::Investigate(Seat(3))).unwrap();
             assert!(matches!(obs.history.last(), Some(Event::PartyRevealed(_))));
