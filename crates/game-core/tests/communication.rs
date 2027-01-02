@@ -361,25 +361,36 @@ fn public_id_never_advances_on_private_events_and_counters_advance_on_public_tra
     let id_before_nom = g.public().discussion.as_ref().unwrap().public_id;
     assert_eq!(id_before_nom, 6); // 1 DirectionChosen + 5 Spoken
 
-    // Nomination increments public_id by 1
+    // Nomination increments public_id by 1 and enters voting ChooseDirection
     g.step(Seat(0), Action::Nominate(Seat(1))).unwrap();
     assert_eq!(g.public().phase, Phase::Voting(Seat(1)));
     let id_after_nom = g.public().discussion.as_ref().unwrap().public_id;
     assert_eq!(id_after_nom, 7);
+
+    // Voting window: choose direction + one speak round before ActOrWait
+    g.step(Seat(0), Action::ChooseDirection(Direction::Clockwise))
+        .unwrap();
+    speak_round(
+        &mut g,
+        &[Seat(1), Seat(2), Seat(3), Seat(4), Seat(0)],
+        silence(),
+    );
+    let id_before_vote = g.public().discussion.as_ref().unwrap().public_id;
+    assert_eq!(id_before_vote, 13); // 7 + 1 DirectionChosen + 5 Spoken
 
     // Individual secret votes push Event::Voted privately; public_id MUST NOT change
     for seat in [Seat(0), Seat(1), Seat(2), Seat(3)] {
         g.step(seat, Action::Vote(Ballot::Yes)).unwrap();
         assert_eq!(
             g.public().discussion.as_ref().unwrap().public_id,
-            id_after_nom
+            id_before_vote
         );
     }
     // Final vote reveals all votes publicly -> increments public_id by 1 and starts legislation_id 1
     g.step(Seat(4), Action::Vote(Ballot::Yes)).unwrap();
     assert_eq!(g.public().phase, Phase::PresidentDiscard);
     let d = g.public().discussion.as_ref().unwrap();
-    assert_eq!(d.public_id, id_after_nom + 1);
+    assert_eq!(d.public_id, id_before_vote + 1);
     assert_eq!(d.legislation_id, 1);
     assert_eq!(d.election, 1);
 
@@ -449,6 +460,9 @@ fn executed_players_are_skipped_in_speaker_queue() {
         let order: Vec<Seat> = (1..=5).map(|off| Seat((p.0 + off) % 5)).collect();
         speak_round(&mut g, &order, silence());
         g.step(p, Action::Nominate(c)).unwrap();
+        g.step(p, Action::ChooseDirection(Direction::Clockwise))
+            .unwrap();
+        speak_round(&mut g, &order, silence());
         for s in (0..5).map(Seat) {
             g.step(s, Action::Vote(Ballot::Yes)).unwrap();
         }
@@ -516,6 +530,9 @@ fn party_revealed_does_not_advance_public_id() {
         let order: Vec<Seat> = (1..=7).map(|off| Seat((p.0 + off) % 7)).collect();
         speak_round(&mut g, &order, silence());
         g.step(p, Action::Nominate(c)).unwrap();
+        g.step(p, Action::ChooseDirection(Direction::Clockwise))
+            .unwrap();
+        speak_round(&mut g, &order, silence());
         for s in (0..7).map(Seat) {
             g.step(s, Action::Vote(Ballot::Yes)).unwrap();
         }

@@ -5,11 +5,11 @@ mod legislation;
 mod replay;
 mod snapshot;
 
-use communication::CommunicationState;
 pub use communication::{
     ClaimRole, Direction, DiscussionState, DiscussionSubphase, EnabledCategories, Protocol, Speech,
     SpeechBody, SpeechOptions,
 };
+use communication::{CommunicationState, RoundVoteDecision};
 use legislation::ShuffleSource;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 pub use replay::{Replay, ReplayError, Summary};
@@ -90,7 +90,7 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         (Group::B, proto) => {
             let protocol = proto.unwrap_or_else(Protocol::standard);
             protocol.validate()?;
-            Some(CommunicationState::new(protocol))
+            Some(CommunicationState::new(protocol, config.players))
         }
     };
     if config
@@ -410,9 +410,7 @@ impl Game {
         let actions = match self.public.phase {
             Phase::Terminal => vec![],
             Phase::Nomination => self.nomination_legal_actions(seat, is_president),
-            Phase::Voting(_) if self.ballots[seat.0 as usize].is_none() => {
-                vec![Action::Vote(Ballot::Yes), Action::Vote(Ballot::No)]
-            }
+            Phase::Voting(_) => self.voting_legal_actions(seat, is_president),
             Phase::PresidentDiscard if is_president => discard_actions(&self.policies.hand),
             Phase::ChancellorDiscard if self.is_chancellor(seat) => {
                 let mut actions = discard_actions(&self.policies.hand);
@@ -476,11 +474,16 @@ impl Game {
             Action::Peek => self.peek(),
             Action::Investigate(target) => self.investigate(target),
             Action::ChooseDirection(direction) => self.choose_direction(seat, direction),
-            Action::Wait => self.wait_round(),
+            Action::Wait => match self.public.phase {
+                Phase::Voting(_) => {
+                    self.submit_voting_decision(seat, RoundVoteDecision::Wait, shuffles)?
+                }
+                _ => self.wait_round(),
+            },
             Action::Speak(speech) => self.speak(seat, speech),
             Action::Nominate(chancellor) => {
                 self.public.phase = Phase::Voting(chancellor);
-                self.clear_discussion_turn();
+                self.enter_voting_window();
                 self.announce(Event::Nominated(Government {
                     president: seat,
                     chancellor,
@@ -501,10 +504,14 @@ impl Game {
             }
             Action::Discard(policy) => self.discard(seat, policy, shuffles)?,
             Action::Vote(ballot) => {
-                self.ballots[seat.0 as usize] = Some(ballot);
-                self.history[seat.0 as usize].push(Event::Voted(ballot));
-                if self.ballots.iter().flatten().count() == self.public.living_count() {
-                    self.reveal(shuffles)?;
+                if self.comm.is_some() {
+                    self.submit_voting_decision(seat, RoundVoteDecision::Vote(ballot), shuffles)?;
+                } else {
+                    self.ballots[seat.0 as usize] = Some(ballot);
+                    self.history[seat.0 as usize].push(Event::Voted(ballot));
+                    if self.ballots.iter().flatten().count() == self.public.living_count() {
+                        self.reveal(shuffles)?;
+                    }
                 }
             }
         }

@@ -207,18 +207,24 @@ def test_group_b_nomination_window_and_public_id_parity() -> None:
     with pytest.raises(ValueError, match="^IllegalAction$"):
         g.step(1, "Wait")
 
-    # Nominate -> secret votes never advance public_id
+    # Nominate -> voting window ChooseDirection + Speak -> secret votes never advance public_id
     g.step(1, {"Nominate": 2})
     id_after_nom = g.observe(0)["public"]["discussion"]["public_id"]
     assert id_after_nom == 12  # 1 dir + 10 spoken + 1 nominated
+    g.step(1, {"ChooseDirection": "Clockwise"})
+    _speak_round(g, [2, 3, 4, 0, 1], "Silence")
+    id_before_vote = g.observe(0)["public"]["discussion"]["public_id"]
+    assert id_before_vote == 18  # 12 + 1 dir + 5 spoken
     for seat in (0, 1, 2, 3):
         g.step(seat, {"Vote": "Yes"})
-        assert g.observe(0)["public"]["discussion"]["public_id"] == id_after_nom
+        assert g.observe(0)["public"]["discussion"]["public_id"] == id_before_vote
     g.step(4, {"Vote": "Yes"})
     disc = g.observe(0)["public"]["discussion"]
-    assert disc["public_id"] == id_after_nom + 1
+    assert disc["public_id"] == id_before_vote + 1
     assert disc["legislation_id"] == 1
     assert disc["election"] == 1
+    assert disc["direction"] == "Clockwise"
+    assert disc["speaker"] is None
 
     # Private discard does not advance public_id; enactment advances public_id & election
     id_before_discard = disc["public_id"]
@@ -234,3 +240,147 @@ def test_group_b_nomination_window_and_public_id_parity() -> None:
     # Group B record() rejects instead of emitting a corrupt Group A version: 1 record
     with pytest.raises(ValueError, match="group B replay not supported"):
         g.record()
+
+
+def test_group_b_voting_window_rounds_and_zero_leakage() -> None:
+    opening = {
+        "roles": ["Hitler", "Fascist", "Liberal", "Liberal", "Liberal"],
+        "deck": ["Liberal"] * 6 + ["Fascist"] * 11,
+        "president": 0,
+    }
+    base = new_game(
+        5,
+        group="B",
+        rules=1,
+        seed=7,
+        opening=opening,
+        protocol=_protocol(nomination_rounds=1, voting_rounds=2),
+    )
+    base.step(0, {"ChooseDirection": "Clockwise"})
+    _speak_round(base, [1, 2, 3, 4, 0], "Silence")
+    base.step(0, {"Nominate": 1})
+
+    disc = base.observe(0)["public"]["discussion"]
+    assert disc["subphase"] == "ChooseDirection"
+    assert disc["round"] == 1
+    assert disc["max_rounds"] == 2
+    assert disc["direction"] is None
+    assert disc["speaker"] is None
+    assert base.legal_actions(0) == [
+        {"ChooseDirection": "Clockwise"},
+        {"ChooseDirection": "CounterClockwise"},
+    ]
+    for other in (1, 2, 3, 4):
+        assert base.legal_actions(other) == []
+
+    base.step(0, {"ChooseDirection": "CounterClockwise"})
+    _speak_round(base, [4, 3, 2, 1, 0], "Silence")
+    id_before_votes = base.observe(0)["public"]["discussion"]["public_id"]
+    assert base.observe(0)["public"]["discussion"]["speaker"] is None
+
+    # Paired hidden-state test during ActOrWait: observer = Seat 3
+    observer = 3
+    g_none = base.fork()
+
+    g_two = base.fork()
+    g_two.step(2, {"Vote": "No"})
+    g_two.step(0, "Wait")
+
+    g_three = base.fork()
+    g_three.step(0, {"Vote": "Yes"})
+    g_three.step(1, {"Vote": "No"})
+    g_three.step(2, "Wait")
+
+    g_four = base.fork()
+    g_four.step(0, {"Vote": "No"})
+    g_four.step(1, {"Vote": "Yes"})
+    g_four.step(2, {"Vote": "Yes"})
+    g_four.step(4, {"Vote": "Yes"})
+
+    ref_obs = g_none.observe(observer)
+    ref_actions = g_none.legal_actions(observer)
+    assert ref_actions == [{"Vote": "Yes"}, {"Vote": "No"}, "Wait"]
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g_none.fork().step(
+            observer,
+            {"Speak": {"body": "Silence", "reply_to": None, "supersedes": None}},
+        )
+
+    for variant in (g_two, g_three, g_four):
+        obs = variant.observe(observer)
+        assert obs == ref_obs
+        assert obs["public"]["discussion"]["public_id"] == id_before_votes
+        assert obs["public"]["discussion"] == ref_obs["public"]["discussion"]
+        assert variant.legal_actions(observer) == ref_actions
+        assert obs.get("speech_options") is None
+        with pytest.raises(ValueError, match="^IllegalAction$"):
+            variant.fork().step(
+                observer,
+                {"Speak": {"body": "Silence", "reply_to": None, "supersedes": None}},
+            )
+
+    # Round 2 Speak paired comparison: different already-voted sets & unrevealed ballots
+    gx = base.fork()
+    gx.step(0, {"Vote": "Yes"})
+    for s in (1, 2, 3, 4):
+        gx.step(s, "Wait")
+
+    gy = base.fork()
+    gy.step(0, {"Vote": "No"})
+    gy.step(1, {"Vote": "Yes"})
+    gy.step(2, {"Vote": "Yes"})
+    gy.step(3, "Wait")
+    gy.step(4, "Wait")
+
+    assert gx.observe(0)["public"]["discussion"]["round"] == 2
+    assert gx.observe(0)["public"]["discussion"]["direction"] == "CounterClockwise"
+
+    voted_opts = None
+    unvoted_opts = None
+    for seat in (4, 3, 2, 1, 0):
+        assert gx.observe(observer) == gy.observe(observer)
+        assert gx.legal_actions(observer) == gy.legal_actions(observer)
+        assert gx.observe(seat)["speech_options"] == gy.observe(seat)["speech_options"]
+        if seat == 0:
+            voted_opts = gx.observe(seat)["speech_options"]
+        if seat == observer:
+            unvoted_opts = gx.observe(seat)["speech_options"]
+        speech = {"body": "Silence", "reply_to": None, "supersedes": None}
+        gx.step(seat, {"Speak": speech})
+        gy.step(seat, {"Speak": speech})
+    assert voted_opts is not None
+    assert voted_opts == unvoted_opts
+
+    # Final round removes Wait; already-voted player rejected with IllegalAction & zero side effects
+    obs_x_before = gx.observe(observer)
+    obs_y_before = gy.observe(observer)
+    assert obs_x_before == obs_y_before
+    assert gx.legal_actions(0) == []
+    assert gx.legal_actions(observer) == [{"Vote": "Yes"}, {"Vote": "No"}]
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        gx.step(0, {"Vote": "No"})
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        gy.step(0, {"Vote": "Yes"})
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        gx.step(observer, "Wait")
+    assert gx.observe(observer) == obs_x_before
+    assert gy.observe(observer) == obs_y_before
+
+    # Complete remaining votes -> simultaneous reveal sorted by Seat, preserving direction/election
+    id_before_reveal = gx.observe(0)["public"]["discussion"]["public_id"]
+    assert id_before_reveal == id_before_votes + 5
+    for s in (4, 3, 2, 1):
+        gx.step(s, {"Vote": "Yes"})
+    disc_after = gx.observe(0)["public"]["discussion"]
+    assert gx.observe(0)["public"]["phase"] == "PresidentDiscard"
+    assert disc_after["public_id"] == id_before_reveal + 1
+    assert disc_after["election"] == 1
+    assert disc_after["legislation_id"] == 1
+    assert disc_after["direction"] == "CounterClockwise"
+    assert disc_after["speaker"] is None
+    assert gx.observe(0)["history"][-2] == {
+        "Revealed": {
+            "votes": [[0, "Yes"], [1, "Yes"], [2, "Yes"], [3, "Yes"], [4, "Yes"]],
+            "elected": True,
+        }
+    }
