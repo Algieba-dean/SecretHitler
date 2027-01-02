@@ -45,3 +45,33 @@ def test_run_random_accepts_explicit_none_max_steps_and_policy_seed() -> None:
 
     game, policy, anomaly = run_random(5, seed=7, policy_seed=None, max_steps=None)
     assert anomaly is None and game.is_terminal() and isinstance(policy, int)
+
+
+def test_group_b_run_random_uses_group_default_max_steps_and_reproduces() -> None:
+    from helpers import make_protocol
+
+    from game_python import load_record, run_random
+
+    relaxed = make_protocol(nomination_rounds=3, voting_rounds=6, executive_rounds=6)
+    game, policy_seed, anomaly = run_random(
+        9, group="B", seed=7, policy_seed=19, protocol=relaxed, max_steps=None
+    )
+    assert anomaly is None and game.is_terminal() and policy_seed == 19
+    assert game.position() > 512
+
+    repeated, _, rep_anomaly = run_random(
+        9, group="B", seed=7, policy_seed=19, protocol=relaxed
+    )
+    assert rep_anomaly is None and repeated.record() == game.record()
+
+    cut, _, failure = run_random(
+        7, group="B", seed=55, policy_seed=99, protocol=None, max_steps=15
+    )
+    assert failure is not None
+    assert cut.outcome() is None
+    assert failure["group"] == "B"
+    assert failure["cause"] == "StepLimit"
+    assert failure["position"] == 15
+    header = json.loads(failure["record"].splitlines()[0])
+    assert header["version"] == 2
+    assert load_record(failure["record"]).at(15).record() == cut.record()

@@ -33,7 +33,60 @@ proptest! {
     }
 }
 
-fn audit(game: &Game, players: u8, voted: &[Seat], dead: &[Seat]) -> Result<(), TestCaseError> {
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4, ..ProptestConfig::default() })]
+    #[test]
+    fn audit_every_action_group_b(seed: u64, policy_seed: u64) {
+        let protocols = [
+            Protocol::compact(),
+            Protocol::standard(),
+            Protocol {
+                legislation_spectator_rounds: 0,
+                ..Protocol::compact()
+            },
+            Protocol {
+                max_messages_per_phase: Some(2),
+                ..Protocol::compact()
+            },
+        ];
+        for players in 5..=10 {
+            let protocol = protocols[(players as usize) % protocols.len()];
+            let config = Config {
+                group: Group::B,
+                seed: Some(seed),
+                protocol: Some(protocol),
+                ..Config::new(players)
+            };
+            let run = run_random(
+                config.clone(),
+                Some(policy_seed),
+                DEFAULT_MAX_STEPS_GROUP_B,
+            )
+            .unwrap();
+            let mut game = new_game(config).unwrap();
+            let record = run.game.record().unwrap();
+            let result = audit_record_group_b(&mut game, players, &record, &run);
+            if let Err(diff) = result {
+                let diagnostic = serde_json::json!({
+                    "rules": 1,
+                    "group": "B",
+                    "players": players,
+                    "seed": seed,
+                    "policy_seed": policy_seed,
+                    "position": game.position(),
+                    "difference": diff.to_string(),
+                    "record": game.record().unwrap(),
+                });
+                let path =
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/random-b-failure.json");
+                std::fs::write(path, diagnostic.to_string()).unwrap();
+                return Err(diff);
+            }
+        }
+    }
+}
+
+fn audit_common(game: &Game, players: u8, dead: &[Seat]) -> Result<PublicState, TestCaseError> {
     let state = game.observe(Seat(0)).unwrap().public;
     let cards = game.policies();
     for (color, enacted, total) in [
@@ -67,12 +120,166 @@ fn audit(game: &Game, players: u8, voted: &[Seat], dead: &[Seat]) -> Result<(), 
     prop_assert!(!dead.contains(&state.president));
     prop_assert!(state.tracker < 3);
     prop_assert_eq!(state.phase == Phase::Terminal, game.is_terminal());
-    let hand_size = match state.phase {
-        Phase::PresidentDiscard => 3,
-        Phase::ChancellorDiscard | Phase::ForcedDiscard | Phase::VetoResponse => 2,
-        _ => 0,
+    let in_claim = state
+        .discussion
+        .as_ref()
+        .is_some_and(|d| d.subphase == DiscussionSubphase::Claim);
+    let hand_size = if in_claim {
+        0
+    } else {
+        match state.phase {
+            Phase::PresidentDiscard => 3,
+            Phase::ChancellorDiscard | Phase::ForcedDiscard | Phase::VetoResponse => 2,
+            Phase::Nomination | Phase::Voting(_) | Phase::Executive(_) | Phase::Terminal => 0,
+        }
     };
     prop_assert_eq!(cards.hand.len(), hand_size);
+    Ok(state)
+}
+
+fn audit_group_b(game: &Game, players: u8, dead: &[Seat]) -> Result<u64, TestCaseError> {
+    let state = audit_common(game, players, dead)?;
+    let d = state
+        .discussion
+        .as_ref()
+        .expect("Group B must have discussion state");
+    prop_assert!(
+        d.round <= d.max_rounds,
+        "round {} > max_rounds {}",
+        d.round,
+        d.max_rounds
+    );
+    if let Some(speaker) = d.speaker {
+        prop_assert!(
+            !dead.contains(&speaker),
+            "executed seat {:?} cannot be speaker",
+            speaker
+        );
+        prop_assert!(
+            state.phase != Phase::Terminal,
+            "terminal state must have no speaker"
+        );
+    }
+    for seat in (0..players).map(Seat) {
+        let view = game.observe(seat).unwrap();
+        prop_assert_eq!(&view.public, &state, "{:?}", seat);
+        if dead.contains(&seat) || state.phase == Phase::Terminal {
+            prop_assert!(
+                view.legal_actions.is_empty(),
+                "dead/terminal seat {:?} must have no legal_actions",
+                seat
+            );
+            prop_assert!(
+                view.speech_options.is_none(),
+                "dead/terminal seat {:?} must have no speech_options",
+                seat
+            );
+        }
+    }
+    Ok(d.public_id)
+}
+
+fn audit_record_group_b(
+    game: &mut Game,
+    players: u8,
+    record: &str,
+    run: &Run,
+) -> Result<(), TestCaseError> {
+    let mut dead = vec![];
+    let mut prev_public_id = audit_group_b(game, players, &dead)?;
+    for line in record.lines().skip(1) {
+        let Frame {
+            seat,
+            action,
+            shuffle,
+        } = serde_json::from_str(line).unwrap();
+        prop_assert!(
+            !dead.contains(&seat),
+            "executed seat {:?} acted with {:?}",
+            seat,
+            action
+        );
+        let prev_phase = game.public().phase;
+        let prev_obs = game.observe(seat).unwrap();
+        if matches!(action, Action::Speak(_)) {
+            prop_assert!(prev_obs.speech_options.is_some());
+        } else {
+            prop_assert!(prev_obs.legal_actions.contains(&action));
+        }
+        if let Action::Execute(target) = action {
+            dead.push(target);
+        }
+        if let Some(deck) = shuffle {
+            game.step_with_shuffle(seat, action, deck)
+        } else {
+            game.step(seat, action)
+        }
+        .map_err(|e| {
+            TestCaseError::fail(format!("expected accepted {seat:?} {action:?}, got {e:?}"))
+        })?;
+        let public_id = audit_group_b(game, players, &dead)?;
+        prop_assert!(
+            public_id >= prev_public_id,
+            "public_id went backwards: {} < {}",
+            public_id,
+            prev_public_id
+        );
+        let next_phase = game.public().phase;
+        match action {
+            Action::Speak(_) | Action::ChooseDirection(_) | Action::Nominate(_) => {
+                prop_assert_eq!(public_id, prev_public_id + 1, "{:?}", action);
+            }
+            Action::Peek => {
+                // Private Peeked push must not advance public_id.
+                prop_assert_eq!(public_id, prev_public_id, "peek leaked public_id");
+            }
+            Action::Investigate(_) => {
+                // Exactly one public Investigated event; PartyRevealed is private.
+                prop_assert_eq!(
+                    public_id,
+                    prev_public_id + 1,
+                    "investigate public_id mismatch"
+                );
+            }
+            Action::Vote(_) if matches!(next_phase, Phase::Voting(_)) => {
+                // Unrevealed vote buffering must not advance public_id.
+                prop_assert_eq!(
+                    public_id,
+                    prev_public_id,
+                    "unrevealed vote leaked public_id"
+                );
+            }
+            Action::Wait if next_phase == prev_phase => {
+                prop_assert_eq!(public_id, prev_public_id, "wait leaked public_id");
+            }
+            Action::Discard(_)
+                if prev_phase == Phase::PresidentDiscard
+                    && next_phase == Phase::ChancellorDiscard =>
+            {
+                // Private discard + hand push must not advance public_id.
+                prop_assert_eq!(
+                    public_id,
+                    prev_public_id,
+                    "private discard leaked public_id"
+                );
+            }
+            _ => {}
+        }
+        prev_public_id = public_id;
+    }
+    prop_assert!(
+        game.is_terminal(),
+        "expected Terminal, got {:?}",
+        run.anomaly
+    );
+    prop_assert_eq!(&*game, &run.game);
+    Ok(())
+}
+
+fn audit(game: &Game, players: u8, voted: &[Seat], dead: &[Seat]) -> Result<(), TestCaseError> {
+    let state = audit_common(game, players, dead)?;
+    let roles = &game.opening().roles;
+    let hand_size = game.policies().hand.len();
     for seat in (0..players).map(Seat) {
         let view = game.observe(seat).unwrap();
         prop_assert_eq!(&view.public, &state, "{:?}", seat);

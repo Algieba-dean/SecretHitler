@@ -277,11 +277,12 @@ fn batch_task(id: String, raw: &Bound<'_, PyAny>) -> PyResult<game_sim::Task> {
         Some(v) => decode(v)?,
         None => None,
     };
-    let max_steps = match fields.remove("max_steps") {
-        Some(v) => decode::<Option<usize>>(v)?.unwrap_or(game_sim::DEFAULT_MAX_STEPS),
-        None => game_sim::DEFAULT_MAX_STEPS,
+    let raw_max_steps = match fields.remove("max_steps") {
+        Some(v) => decode::<Option<usize>>(v)?,
+        None => None,
     };
     let config = config_from_fields(decode(players)?, fields)?;
+    let max_steps = raw_max_steps.unwrap_or_else(|| game_sim::default_max_steps(config.group));
     Ok(game_sim::Task::new(id, config, policy_seed, max_steps))
 }
 
@@ -295,52 +296,58 @@ fn run_batch(
     workers: Option<&Bound<'_, PyAny>>,
     options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
-    let jobs = match (tasks, players, games) {
-        (Some(tasks), None, None) => tasks
-            .cast_exact::<PyDict>()
-            .map_err(|_| invalid())?
-            .iter()
-            .map(|(id, raw)| batch_task(decode_py(&id)?, &raw))
-            .collect::<PyResult<Vec<_>>>()?,
-        (None, Some(players), Some(games)) => {
-            let count: u32 = decode_py(games)?;
-            let players = decode_py(players)?;
-            (0..count)
-                .map(|id| {
-                    game_sim::Task::new(
-                        id.to_string(),
-                        Config::new(players),
-                        None,
-                        game_sim::DEFAULT_MAX_STEPS,
-                    )
-                })
-                .collect()
-        }
-        _ => return Err(invalid()),
-    };
-    let workers = workers.map(decode_py).transpose()?.flatten().unwrap_or(1);
-    let mode_str = match options {
-        None => "summary".to_string(),
+    let mut opt_fields = match options {
+        None => serde_json::Map::new(),
         Some(opts) => {
-            let Value::Object(mut fields) = py_to_json(opts, 4)? else {
+            let Value::Object(fields) = py_to_json(opts, 16)? else {
                 return Err(invalid());
             };
-            let mode = match fields.remove("mode") {
-                Some(Value::String(s)) => s,
-                None => "summary".to_string(),
-                _ => return Err(invalid()),
-            };
-            if !fields.is_empty() {
-                return Err(invalid());
-            }
-            mode
+            fields
         }
+    };
+    let mode_str = match opt_fields.remove("mode") {
+        Some(Value::String(s)) => s,
+        None => "summary".to_string(),
+        _ => return Err(invalid()),
     };
     let mode = match mode_str.as_str() {
         "summary" => game_sim::RecordMode::Summary,
         "full" => game_sim::RecordMode::Full,
         _ => return Err(invalid()),
     };
+    let jobs = match (tasks, players, games) {
+        (Some(tasks), None, None) => {
+            if !opt_fields.is_empty() {
+                return Err(invalid());
+            }
+            tasks
+                .cast_exact::<PyDict>()
+                .map_err(|_| invalid())?
+                .iter()
+                .map(|(id, raw)| batch_task(decode_py(&id)?, &raw))
+                .collect::<PyResult<Vec<_>>>()?
+        }
+        (None, Some(players), Some(games)) => {
+            let count: u32 = decode_py(games)?;
+            let players: u8 = decode_py(players)?;
+            let mut cfg_fields = serde_json::Map::new();
+            for key in ["group", "protocol"] {
+                if let Some(value) = opt_fields.remove(key) {
+                    cfg_fields.insert(key.to_string(), value);
+                }
+            }
+            if !opt_fields.is_empty() {
+                return Err(invalid());
+            }
+            let config = config_from_fields(players, cfg_fields)?;
+            let max_steps = game_sim::default_max_steps(config.group);
+            (0..count)
+                .map(|id| game_sim::Task::new(id.to_string(), config.clone(), None, max_steps))
+                .collect()
+        }
+        _ => return Err(invalid()),
+    };
+    let workers = workers.map(decode_py).transpose()?.flatten().unwrap_or(1);
     let batch = py
         .detach(move || game_sim::run_batch(jobs, workers, mode))
         .map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
@@ -356,14 +363,16 @@ fn run_random(
     max_steps: Option<&Bound<'_, PyAny>>,
     options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<(Controller, u64, Py<PyAny>)> {
+    let config = configuration(players, options)?;
+    let limit = max_steps
+        .map(decode_py)
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| game_sim::default_max_steps(config.group));
     let run = game_sim::run_random(
-        configuration(players, options)?,
+        config,
         policy_seed.map(decode_py).transpose()?.flatten(),
-        max_steps
-            .map(decode_py)
-            .transpose()?
-            .flatten()
-            .unwrap_or(game_sim::DEFAULT_MAX_STEPS),
+        limit,
     )
     .map_err(error)?;
     Ok((
