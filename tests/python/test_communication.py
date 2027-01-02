@@ -221,19 +221,37 @@ def test_group_b_nomination_window_and_public_id_parity() -> None:
     g.step(4, {"Vote": "Yes"})
     disc = g.observe(0)["public"]["discussion"]
     assert disc["public_id"] == id_before_vote + 1
-    assert disc["legislation_id"] == 1
+    assert disc["legislation_id"] == 0
     assert disc["election"] == 1
     assert disc["direction"] == "Clockwise"
-    assert disc["speaker"] is None
+    assert disc["subphase"] == "Speak"
+    assert disc["speaker"] == 3
 
-    # Private discard does not advance public_id; enactment advances public_id & election
-    id_before_discard = disc["public_id"]
+    # Spectator discussion round reuses voting direction (Clockwise skipping 1, 2 -> 3, 4, 0)
+    _speak_round(g, [3, 4, 0], "Silence")
+
+    # Private discard does not advance public_id; enactment advances public_id & legislation_id
+    id_before_discard = g.observe(0)["public"]["discussion"]["public_id"]
     g.step(1, {"Discard": "Liberal"})
     assert g.observe(0)["public"]["discussion"]["public_id"] == id_before_discard
     g.step(2, {"Discard": "Liberal"})
+    disc_claim = g.observe(0)["public"]["discussion"]
+    assert disc_claim["public_id"] == id_before_discard + 1
+    assert disc_claim["election"] == 1
+    assert disc_claim["legislation_id"] == 1
+    assert disc_claim["subphase"] == "Claim"
+    assert disc_claim["claim_role"] == "Chancellor"
+    assert disc_claim["speaker"] == 2
+    speech = {"body": "Silence", "reply_to": None, "supersedes": None}
+    g.step(2, {"Speak": speech})
+    disc_pres_claim = g.observe(0)["public"]["discussion"]
+    assert disc_pres_claim["claim_role"] == "President"
+    assert disc_pres_claim["speaker"] == 1
+    g.step(1, {"Speak": speech})
     disc_next = g.observe(0)["public"]["discussion"]
-    assert disc_next["public_id"] == id_before_discard + 1
+    assert disc_next["public_id"] == id_before_discard + 3
     assert disc_next["election"] == 2
+    assert disc_next["legislation_id"] == 1
     assert disc_next["subphase"] == "ChooseDirection"
     assert disc_next["round"] == 1
 
@@ -375,12 +393,189 @@ def test_group_b_voting_window_rounds_and_zero_leakage() -> None:
     assert gx.observe(0)["public"]["phase"] == "PresidentDiscard"
     assert disc_after["public_id"] == id_before_reveal + 1
     assert disc_after["election"] == 1
-    assert disc_after["legislation_id"] == 1
+    assert disc_after["legislation_id"] == 0
     assert disc_after["direction"] == "CounterClockwise"
-    assert disc_after["speaker"] is None
+    assert disc_after["subphase"] == "Speak"
+    assert disc_after["speaker"] == 4
     assert gx.observe(0)["history"][-2] == {
         "Revealed": {
             "votes": [[0, "Yes"], [1, "Yes"], [2, "Yes"], [3, "Yes"], [4, "Yes"]],
             "elected": True,
         }
     }
+
+
+def _elect_yes(game: Any, president: int, chancellor: int, direction: str) -> None:
+    n = game.observe(0)["public"]["players"]
+    step_dir = 1 if direction == "Clockwise" else -1
+    executed = set(game.observe(0)["public"].get("executed", []))
+    order = [
+        (president + step_dir * off) % n
+        for off in range(1, n + 1)
+        if (president + step_dir * off) % n not in executed
+    ]
+    game.step(president, {"ChooseDirection": direction})
+    _speak_round(game, order, "Silence")
+    game.step(president, {"Nominate": chancellor})
+    game.step(president, {"ChooseDirection": direction})
+    _speak_round(game, order, "Silence")
+    for s in order:
+        game.step(s, {"Vote": "Yes"})
+
+
+def test_group_b_legislation_spectator_claim_executive_and_peek() -> None:
+    opening = {
+        "roles": [
+            "Hitler",
+            "Fascist",
+            "Fascist",
+            "Liberal",
+            "Liberal",
+            "Liberal",
+            "Liberal",
+        ],
+        "deck": ["Fascist", "Fascist", "Liberal"] * 5 + ["Fascist", "Liberal"],
+        "president": 0,
+    }
+    g = new_game(
+        7,
+        group="B",
+        rules=1,
+        seed=7,
+        opening=opening,
+        protocol=_protocol(
+            nomination_rounds=1,
+            voting_rounds=1,
+            executive_rounds=2,
+            legislation_spectator_rounds=1,
+        ),
+    )
+
+    # Round 1: elect (0, 1) CounterClockwise -> spectators [6, 5, 4, 3, 2]
+    _elect_yes(g, 0, 1, "CounterClockwise")
+    disc = g.observe(0)["public"]["discussion"]
+    assert disc["subphase"] == "Speak"
+    assert disc["direction"] == "CounterClockwise"
+    assert disc["speaker"] == 6
+    assert g.legal_actions(0) == []
+    assert g.legal_actions(1) == []
+    _speak_round(g, [6, 5, 4, 3, 2], "Silence")
+    g.step(0, {"Discard": "Liberal"})
+    g.step(1, {"Discard": "Fascist"})
+
+    # Ordered claiming: Chancellor (1) -> President (0)
+    disc = g.observe(0)["public"]["discussion"]
+    assert disc["subphase"] == "Claim"
+    assert disc["claim_role"] == "Chancellor"
+    assert disc["speaker"] == 1
+    assert disc["legislation_id"] == 1
+    for seat in range(7):
+        assert g.legal_actions(seat) == []
+        assert g.observe(seat)["hand"] == []
+    refuse = {"body": "Refuse", "reply_to": None, "supersedes": None}
+    silence = {"body": "Silence", "reply_to": None, "supersedes": None}
+    g.step(1, {"Speak": refuse})
+    disc = g.observe(0)["public"]["discussion"]
+    assert disc["claim_role"] == "President"
+    assert disc["speaker"] == 0
+    assert g.observe(0)["history"][-1]["Spoken"]["speech"] == refuse
+    g.step(0, {"Speak": silence})
+
+    # Round 2: enact 2F -> triggers Investigate window (ChooseDirection -> Speak -> ActOrWait)
+    _elect_yes(g, 1, 2, "Clockwise")
+    _speak_round(g, [3, 4, 5, 6, 0], "Silence")
+    g.step(1, {"Discard": "Liberal"})
+    g.step(2, {"Discard": "Fascist"})
+    g.step(2, {"Speak": silence})
+    g.step(1, {"Speak": silence})
+    assert g.observe(1)["public"]["phase"] == {"Executive": "Investigate"}
+    assert g.legal_actions(1) == [
+        {"ChooseDirection": "Clockwise"},
+        {"ChooseDirection": "CounterClockwise"},
+    ]
+    g.step(1, {"ChooseDirection": "CounterClockwise"})
+    inv_order = [0, 6, 5, 4, 3, 2, 1]
+    _speak_round(g, inv_order, "Silence")
+    assert "Wait" in g.legal_actions(1)
+    g.step(1, "Wait")
+    _speak_round(g, inv_order, "Refuse")
+    assert "Wait" not in g.legal_actions(1)
+    g.step(1, {"Investigate": 3})
+    assert g.observe(1)["public"]["phase"] == "Nomination"
+
+    # Zero spectator rounds ablation skips directly to PresidentDiscard
+    g_zero = new_game(
+        5,
+        group="B",
+        rules=1,
+        seed=7,
+        opening={
+            "roles": ["Hitler", "Fascist", "Liberal", "Liberal", "Liberal"],
+            "deck": ["Fascist", "Fascist", "Liberal"] * 5 + ["Fascist", "Liberal"],
+            "president": 0,
+        },
+        protocol=_protocol(
+            nomination_rounds=1,
+            voting_rounds=1,
+            executive_rounds=1,
+            legislation_spectator_rounds=0,
+        ),
+    )
+    for r in range(3):
+        p = g_zero.observe(0)["public"]["president"]
+        c = (p + 1) % 5
+        _elect_yes(g_zero, p, c, "Clockwise")
+        assert g_zero.observe(p)["public"]["discussion"]["subphase"] == "ActOrWait"
+        g_zero.step(p, {"Discard": "Liberal"})
+        g_zero.step(c, {"Discard": "Fascist"})
+        g_zero.step(c, {"Speak": silence})
+        g_zero.step(p, {"Speak": silence})
+    # 5p 3F Peek bypasses ChooseDirection and Speak
+    p_peek = g_zero.observe(0)["public"]["president"]
+    assert g_zero.observe(p_peek)["public"]["phase"] == {"Executive": "Peek"}
+    assert g_zero.legal_actions(p_peek) == ["Peek"]
+    g_zero.step(p_peek, "Peek")
+    assert g_zero.observe(p_peek)["public"]["phase"] == "Nomination"
+
+
+@pytest.mark.parametrize("players", [5, 6, 7, 8, 9, 10])
+def test_group_b_end_to_end_all_table_sizes(players: int) -> None:
+    g = new_game(
+        players,
+        group="B",
+        rules=1,
+        seed=200 + players,
+        protocol=_protocol(nomination_rounds=1, voting_rounds=2, executive_rounds=2),
+    )
+    speech = {"body": "Silence", "reply_to": None, "supersedes": None}
+    steps = 0
+    while g.observe(0)["public"]["phase"] != "Terminal":
+        steps += 1
+        assert steps < 5000
+        disc = g.observe(0)["public"]["discussion"]
+        speaker = disc["speaker"]
+        if speaker is not None:
+            assert g.observe(speaker)["speech_options"] is not None
+            g.step(speaker, {"Speak": speech})
+            continue
+        progressed = False
+        for seat in range(players):
+            actions = g.legal_actions(seat)
+            if not actions:
+                continue
+            action = next(
+                (a for a in actions if a not in ("Wait", "RequestVeto")),
+                actions[0],
+            )
+            g.step(seat, action)
+            progressed = True
+            break
+        assert progressed
+    disc_end = g.observe(0)["public"]["discussion"]
+    assert disc_end["speaker"] is None
+    assert disc_end["claim_role"] is None
+    for seat in range(players):
+        assert g.legal_actions(seat) == []
+        assert g.observe(seat).get("speech_options") is None
+        with pytest.raises(ValueError, match="^IllegalAction$"):
+            g.step(seat, {"Speak": speech})

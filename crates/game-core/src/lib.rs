@@ -411,27 +411,23 @@ impl Game {
             Phase::Terminal => vec![],
             Phase::Nomination => self.nomination_legal_actions(seat, is_president),
             Phase::Voting(_) => self.voting_legal_actions(seat, is_president),
-            Phase::PresidentDiscard if is_president => discard_actions(&self.policies.hand),
+            Phase::PresidentDiscard if is_president => {
+                self.legislation_action_or_empty(discard_actions(&self.policies.hand))
+            }
             Phase::ChancellorDiscard if self.is_chancellor(seat) => {
                 let mut actions = discard_actions(&self.policies.hand);
                 if self.public.fascist >= 5 {
                     actions.push(Action::RequestVeto);
                 }
-                actions
+                self.legislation_action_or_empty(actions)
             }
             Phase::ForcedDiscard if self.is_chancellor(seat) => {
-                discard_actions(&self.policies.hand)
+                self.legislation_action_or_empty(discard_actions(&self.policies.hand))
             }
-            Phase::VetoResponse if is_president => vec![Action::AcceptVeto, Action::RejectVeto],
-            Phase::Executive(Power::Investigate) if is_president => self.investigation_targets(),
-            Phase::Executive(Power::Peek) if is_president => vec![Action::Peek],
-            Phase::Executive(Power::SpecialElection) if is_president => self
-                .living_others(seat)
-                .map(Action::SpecialElection)
-                .collect(),
-            Phase::Executive(Power::Execute) if is_president => {
-                self.living_others(seat).map(Action::Execute).collect()
+            Phase::VetoResponse if is_president => {
+                self.legislation_action_or_empty(vec![Action::AcceptVeto, Action::RejectVeto])
             }
+            Phase::Executive(power) => self.executive_legal_actions(seat, is_president, power),
             _ => vec![],
         };
         Ok(actions)
@@ -492,6 +488,7 @@ impl Game {
             Action::RequestVeto => {
                 self.announce(Event::VetoRequested);
                 self.public.phase = Phase::VetoResponse;
+                self.enter_legislation_spectator_window();
             }
             Action::RejectVeto => {
                 self.announce(Event::VetoRejected);
