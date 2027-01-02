@@ -178,3 +178,29 @@ def test_short_draw_pile_recycles_only_the_remaining_cards():
     assert view["history"][-2:] == [{"Enacted": red}, "Shuffled"]
     assert game.policies()["draw"] == order
     assert game.shuffles() == [order]
+
+
+def test_snapshot_restores_hand_and_shuffle_for_independent_controllers():
+    from game_python import restore
+
+    game = fifth_hand(False)
+    checkpoint = game.snapshot()
+    assert checkpoint["position"] == game.position() == 39
+    other = restore(checkpoint)
+    fork = other.fork()
+    assert other.observe(0)["hand"] == ["Fascist", "Fascist"]
+    order = ["Liberal"] * 2 + ["Fascist"] * 10
+    fork.step_with_shuffle(0, {"Discard": "Fascist"}, order)
+    assert restore(fork.snapshot()).shuffles() == [order]
+    assert game.shuffles() == other.shuffles() == []
+    for g in (game, other):
+        g.step(0, {"Discard": "Fascist"})
+    assert game.shuffles() == other.shuffles()
+    for seat in range(5):
+        assert game.observe(seat) == other.observe(seat)
+    with pytest.raises(ValueError):
+        restore(checkpoint | {"version": 2})
+    checkpoint["game"]["policies"]["hand"] = []
+    with pytest.raises(ValueError):
+        restore(checkpoint)
+    assert game.position() == 40

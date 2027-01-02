@@ -230,3 +230,114 @@ fn illegal_attempts_do_not_advance_the_seeded_shuffle() {
     assert_eq!(trial.shuffles(), clean.shuffles());
     assert_eq!(trial.policies(), clean.policies());
 }
+
+#[test]
+fn snapshot_before_last_ballot_keeps_secret_votes_and_position() {
+    let mut game = new_game(setup(5)).unwrap();
+    game.step(Seat(4), Action::Nominate(Seat(1))).unwrap();
+    for (i, b) in [Yes, Yes, Ballot::No, Ballot::No].into_iter().enumerate() {
+        game.step(Seat(i as u8), Action::Vote(b)).unwrap();
+    }
+    assert_eq!(
+        game.step(Seat(0), Action::Vote(Yes)),
+        Err(Error::IllegalAction)
+    );
+    let checkpoint = game.snapshot();
+    assert_eq!(checkpoint.position(), 5);
+    game.step(Seat(4), Action::Vote(Ballot::No)).unwrap();
+    assert_eq!(game.observe(Seat(4)).unwrap().public.tracker, 1);
+    let mut resumed = Game::restore(&checkpoint);
+    assert_eq!(resumed.position(), 5);
+    assert!(resumed.legal_actions(Seat(0)).unwrap().is_empty());
+    assert_eq!(
+        resumed.observe(Seat(4)).unwrap().history,
+        [Event::Nominated(Government {
+            president: Seat(4),
+            chancellor: Seat(1)
+        })]
+    );
+    let view = resumed.step(Seat(4), Action::Vote(Yes)).unwrap();
+    assert_eq!(view.hand, [L, L, L]);
+    assert_eq!(resumed.position(), 6);
+    assert_eq!(game.observe(Seat(4)).unwrap().public.tracker, 1);
+}
+
+#[test]
+fn snapshot_forks_keep_private_hands_and_shuffle_streams_independent() {
+    let mut original = fifth_hand(5, false);
+    let mut sibling = original.fork();
+    let mut changed = sibling.fork();
+    let order = vec![L, L, F, F, F, F, F, F, F, F, F, F];
+    changed
+        .step_with_shuffle(Seat(0), Discard(F), order.clone())
+        .unwrap();
+    assert_eq!(changed.shuffles(), [order]);
+    for g in [&mut original, &mut sibling] {
+        assert_eq!(g.position(), 39);
+        assert!(g.shuffles().is_empty());
+        assert_eq!(g.observe(Seat(0)).unwrap().hand, [F, F]);
+        assert!(g.observe(Seat(3)).unwrap().hand.is_empty());
+        g.step(Seat(0), Discard(F)).unwrap();
+        assert_eq!(g.position(), 40);
+        assert_eq!(g.shuffles().len(), 1);
+    }
+    assert_eq!(original.shuffles(), sibling.shuffles());
+    for seat in (0..5).map(Seat) {
+        assert_eq!(original.observe(seat), sibling.observe(seat));
+    }
+}
+
+#[test]
+fn snapshot_roundtrip_validates_both_sides_of_shuffle() {
+    let mut game = fifth_hand(5, false);
+    let order = vec![L, F, L, F, F, F, F, F, F, F, F, F];
+    for position in [39, 40] {
+        let wire = serde_json::to_value(game.snapshot()).unwrap();
+        assert_eq!(wire["version"], 1);
+        assert_eq!(wire["position"], position);
+        let decoded: Snapshot = serde_json::from_value(wire.clone()).unwrap();
+        let mut restored = Game::restore(&decoded);
+        for seat in (0..5).map(Seat) {
+            assert_eq!(restored.observe(seat), game.observe(seat));
+            assert_eq!(restored.legal_actions(seat), game.legal_actions(seat));
+        }
+        for key in ["version", "rules", "position"] {
+            let mut bad = wire.clone();
+            bad[key] = 999.into();
+            assert!(serde_json::from_value::<Snapshot>(bad).is_err());
+        }
+        let mut bad = wire;
+        bad["game"]["history"][0] = serde_json::json!([]);
+        assert!(serde_json::from_value::<Snapshot>(bad).is_err());
+        if position == 39 {
+            assert_eq!(restored.observe(Seat(0)).unwrap().hand, [F, F]);
+            for g in [&mut restored, &mut game] {
+                g.step_with_shuffle(Seat(0), Discard(F), order.clone())
+                    .unwrap();
+            }
+            assert_eq!(restored.shuffles(), game.shuffles());
+        } else {
+            assert_eq!(restored.shuffles(), std::slice::from_ref(&order));
+            election(&mut restored, 4, 1, Yes);
+            assert_eq!(restored.observe(Seat(4)).unwrap().hand, [L, F, L]);
+        }
+    }
+}
+
+#[test]
+fn snapshot_rejects_an_unrecorded_recycle_even_with_matching_card_counts() {
+    let mut game = fifth_hand(5, false);
+    let mut unshuffled = vec![L, L];
+    unshuffled.extend([F; 10]);
+    game.step_with_shuffle(Seat(0), Discard(F), unshuffled)
+        .unwrap();
+    let mut bad = serde_json::to_value(game.snapshot()).unwrap();
+    bad["game"]["shuffles"] = serde_json::json!([]);
+    for history in bad["game"]["history"].as_array_mut().unwrap() {
+        assert_eq!(
+            history.as_array_mut().unwrap().pop(),
+            Some("Shuffled".into())
+        );
+    }
+    assert!(serde_json::from_value::<Snapshot>(bad).is_err());
+}

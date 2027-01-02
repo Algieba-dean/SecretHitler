@@ -1,5 +1,5 @@
 use game_core::{Config, Error, Game};
-use pyo3::types::{PyDict, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -27,6 +27,9 @@ fn data(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
     }
     if value.is_none() {
         return Ok(Value::Null);
+    }
+    if let Ok(b) = value.cast_exact::<PyBool>() {
+        return Ok(Value::Bool(b.is_true()));
     }
     if let Ok(n) = value.cast_exact::<PyInt>() {
         return n.extract::<u64>().map(Value::from).map_err(|_| invalid());
@@ -95,8 +98,26 @@ fn new_game(
         .map(Controller)
         .map_err(error)
 }
+#[pyfunction]
+fn restore(snapshot: &Bound<'_, PyAny>) -> PyResult<Controller> {
+    let checked = serde_json::from_value(data(snapshot, 32)?).map_err(|_| invalid())?;
+    Ok(Controller(Game::restore(&checked)))
+}
+
 #[pymethods]
 impl Controller {
+    fn snapshot(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        output(py, self.0.snapshot())
+    }
+
+    fn fork(&self) -> Self {
+        Self(self.0.fork())
+    }
+
+    fn position(&self) -> usize {
+        self.0.position()
+    }
+
     fn is_terminal(&self) -> bool {
         self.0.is_terminal()
     }
@@ -160,5 +181,6 @@ impl Controller {
 #[pymodule]
 fn game_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Controller>()?;
+    module.add_function(wrap_pyfunction!(restore, module)?)?;
     module.add_function(wrap_pyfunction!(new_game, module)?)
 }

@@ -1,9 +1,11 @@
+mod snapshot;
 use rand::{
     Rng, SeedableRng, TryRngCore,
     rngs::{OsRng, StdRng},
     seq::SliceRandom,
 };
 use serde::{Deserialize, Serialize};
+pub use snapshot::Snapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Group {
@@ -45,10 +47,14 @@ pub enum Error {
 }
 
 /// Trusted controller. Give strategies only their observation and legal actions.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Game {
+    actions: Vec<(Seat, Action)>,
     shuffles: Vec<Vec<Policy>>,
+    #[serde(skip)]
     supplied_shuffle: Option<Vec<Policy>>,
+    #[serde(skip)]
+    invalid_shuffle: bool,
     seed: u64,
     opening: Opening,
     public: PublicState,
@@ -93,8 +99,10 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         last_government: None,
     };
     Ok(Game {
+        actions: vec![],
         shuffles: vec![],
         supplied_shuffle: None,
+        invalid_shuffle: false,
         seed,
         policies: Policies {
             draw: opening.deck.clone(),
@@ -347,6 +355,7 @@ impl Game {
                 }
             }
         }
+        self.actions.push((seat, action));
         self.observe(seat)
     }
 }
@@ -539,6 +548,7 @@ impl Game {
         if let Some(order) = self.supplied_shuffle.as_ref() {
             let blues = |deck: &[Policy]| deck.iter().filter(|&&p| p == Policy::Liberal).count();
             if order.len() != cards.draw.len() || blues(order) != blues(&cards.draw) {
+                self.invalid_shuffle = true;
                 return;
             }
             cards.draw = self.supplied_shuffle.take().unwrap();
