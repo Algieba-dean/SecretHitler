@@ -1,0 +1,15 @@
+repos:
+  - repo: local
+    hooks:
+      - id: check-core
+        name: Rust core checks
+        language: system
+        entry: powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -CoreOnly
+        pass_filenames: false
+        files: '(^Cargo\.|^crates/game-core/)'
+      - id: check-workspace
+        name: Workspace build, lint, typecheck, and tests
+        language: system
+        entry: powershell -ExecutionPolicy Bypass -File scripts/check.ps1
+        pass_filenames: false
+        files: '(^Cargo\.|^crates/|^pyproject\.toml|^uv\.lock|\.pyi?$|^scripts/check\.ps1$)'

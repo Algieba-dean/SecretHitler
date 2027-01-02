@@ -1,0 +1,30 @@
+[project]
+name = "game-python"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+
+[tool.uv]
+link-mode = "copy"
+
+[tool.uv.workspace]
+members = []
+
+[build-system]
+requires = ["maturin==1.9.6"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "crates/game-python/Cargo.toml"
+locked = true
+features = ["pyo3/extension-module"]
+
+[dependency-groups]
+dev = ["pytest", "hypothesis", "ruff", "pyright", "maturin==1.9.6"]
+
+[tool.pyright]
+include = ["tests/python", "examples"]
+venvPath = "."
+venv = ".venv"
+
+[tool.ruff.lint]
+extend-select = ["I"]

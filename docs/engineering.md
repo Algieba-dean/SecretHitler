@@ -1,6 +1,6 @@
 # 开发与技术栈
 
-首期仅支持本机 Windows 原生开发。使用 uv、Cargo 和 pnpm 管理各自的依赖，启用相应模块时提交锁文件。当前不要求 Docker、Linux 或 macOS 支持。本文记录已选方案，具体工具随模块逐步接入。
+首期仅支持本机 Windows 原生开发。使用 uv、Cargo 和 pnpm 管理各自的依赖，启用相应模块时提交锁文件。当前不要求 Docker、Linux 或 macOS 支持。
 
 ## 架构决策
 
@@ -22,8 +22,43 @@
 | 本地服务 | FastAPI 与 WebSocket，默认只监听本机。训练生命周期独立于浏览器 |
 | 界面 | React、TypeScript、Vite、Tailwind CSS、Apache ECharts、TanStack Query、pnpm。使用 impeccable 设计和打磨界面 |
 
-## 质量检查
+## 环境要求
 
-- Rust 使用 rustfmt、Clippy、proptest 和 Criterion。Python 使用 Ruff、Pyright、pytest 和 Hypothesis。
-- 前端使用 Vitest 与 Playwright。使用 pre-commit 和 GitHub Actions 按模块启用检查，首期以 Windows 为验收平台。
-- 从统一对局入口验证法案守恒、身份名额、出局限制、合法行动、信息隔离与重放一致性。随机对局在明确的阶段期限与合法行动条件下检查终局，触及测试步数上限时保留复现记录，不判为正常胜负。
+Windows x64 安装：
+- Visual Studio Build Tools（C++ 桌面开发工作负载）与 Windows SDK
+- `rustup` stable MSVC 工具链及组件：`rustup component add rustfmt clippy`
+- x64 CPython 3.12、`uv 0.6.10`、Node.js 22 或 24（供 Pyright 使用）
+
+`uv` 在 [pyproject.toml](../pyproject.toml) 中固定 `link-mode = "copy"`，避免跨盘硬链接警告。仓库根目录 `.gitattributes` 统一换行符为 LF。
+
+## 统一检查入口
+
+CI（[.github/workflows/core.yml](../.github/workflows/core.yml)）、pre-commit（[.pre-commit-config.yaml](../.pre-commit-config.yaml)）与本地开发共用 [scripts/check.ps1](../scripts/check.ps1)。**每次修改 Rust 或切换 worktree 后先重装 `game-python`**（默认完整模式自动执行）。
+
+```powershell
+# 仅检查纯 Rust 核心（无需 Python，禁止 OsRng/ThreadRng）
+powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -CoreOnly
+
+# 全量检查：fmt + clippy + cargo test + uv sync + ruff + pyright + pytest
+powershell -ExecutionPolicy Bypass -File scripts/check.ps1
+
+# 跳过扩展重构建或输出详细测试日志
+powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -SkipBuild
+powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -VerboseOutput
+```
+
+可用 `uv tool install pre-commit` 安装提交前检查，再运行 `pre-commit install` 与 `pre-commit run --all-files`。
+
+## 参考与报告
+
+- [Python 对局接口、重放与批量模拟](python-api.md)：逐步操作、快照分叉、JSONL 重放、随机单局与批量运行示例
+- [阶段一正确性验收报告（A 组）](acceptance-report.md)：5–10 人规则覆盖矩阵、信息隔离与跨接口一致性
+- [Windows Release 性能基线报告](performance-baseline.md)：Criterion 与工作集内存实测结果及复跑命令
+- [代码审查标准](../CODING_STANDARDS.md)：供 `code-review` 使用的设计与边界判断标准
+
+```powershell
+# 可运行演示与 Release 性能基线（Criterion 过程日志默认写入 target/criterion/bench.log）
+uv run --locked python examples/batch.py
+uv run --locked python examples/replay.py play target/game.jsonl --players 7 --seed 7 --policy-seed 19
+powershell -ExecutionPolicy Bypass -File scripts/baseline.ps1
+```

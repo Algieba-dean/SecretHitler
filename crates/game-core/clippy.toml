@@ -1,0 +1,7 @@
+disallowed-types = [
+    { path = "rand::rngs::OsRng", allow-invalid = true, reason = "game-core must stay deterministic; resolve seeds in game-sim or callers (ADR-0005)" },
+    { path = "rand::rngs::ThreadRng", allow-invalid = true, reason = "game-core must not use thread-local implicit randomness (ADR-0005)" },
+]
+disallowed-methods = [
+    { path = "rand::rng", allow-invalid = true, reason = "game-core must not use implicit global randomness (ADR-0005)" },
+]

@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/game-core", "crates/game-python", "crates/game-sim"]
+resolver = "3"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }

@@ -2,3 +2,10 @@
 /.codex/
 .env
 .env.local
+/target/
+/.venv/
+__pycache__/
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+*.pyd
