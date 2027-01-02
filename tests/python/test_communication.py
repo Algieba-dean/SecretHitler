@@ -516,7 +516,7 @@ def test_group_b_legislation_spectator_claim_executive_and_peek() -> None:
             legislation_spectator_rounds=0,
         ),
     )
-    for r in range(3):
+    for _r in range(3):
         p = g_zero.observe(0)["public"]["president"]
         c = (p + 1) % 5
         _elect_yes(g_zero, p, c, "Clockwise")

@@ -33,4 +33,15 @@ venvPath = "."
 venv = ".venv"
 
 [tool.ruff.lint]
-extend-select = ["I"]
+extend-select = ["I", "B", "C901", "PLR0915"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.ruff.lint.pylint]
+max-statements = 80
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["C901", "PLR0915"]
+"packages/*/tests/**/*.py" = ["C901", "PLR0915"]
+"examples/*.py" = ["PLR0915"]

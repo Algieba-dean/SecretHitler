@@ -33,6 +33,14 @@ Windows x64 安装：
 
 `uv` 在 [pyproject.toml](../pyproject.toml) 中固定 `link-mode = "copy"`，避免跨盘硬链接警告。仓库根目录 `.gitattributes` 统一换行符为 LF。
 
+若本机 Windows `.git` 目录所有权与当前用户不同，执行一次：
+
+```powershell
+git config --global --add safe.directory E:/Code/SecretHitler
+```
+
+多 worktree 并行开发时，可选装 `sccache` 并设置 `RUSTC_WRAPPER=sccache` 复用 Rust 编译缓存，显著缩短冷编译耗时。
+
 ## 统一检查入口
 
 CI（[.github/workflows/core.yml](../.github/workflows/core.yml)）、pre-commit（[.pre-commit-config.yaml](../.pre-commit-config.yaml)）与本地开发共用 [scripts/check.ps1](../scripts/check.ps1)。**每次修改 Rust 或切换 worktree 后先重装 `game-python`**（默认完整模式自动执行）。
@@ -41,7 +49,7 @@ CI（[.github/workflows/core.yml](../.github/workflows/core.yml)）、pre-commit
 # 仅检查纯 Rust 核心（无需 Python，禁止 OsRng/ThreadRng）
 powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -CoreOnly
 
-# 全量检查：fmt + clippy + cargo test + uv sync + ruff + pyright + pytest
+# 全量检查：fmt + clippy + cargo test + uv sync + LF 检查 + import/demo 冒烟 + ruff + pyright + pytest（含 packages/research）
 powershell -ExecutionPolicy Bypass -File scripts/check.ps1
 
 # 跳过扩展重构建或输出详细测试日志

@@ -80,29 +80,40 @@ def _extract_numeric_win_rate(
         return None, value["reason"], None
     if type(value) is int or type(value) is float:
         num = float(value)
-        if math.isfinite(num):
-            return num, None, "scalar"
-        return None, "non_finite_win_rate", None
-    if type(value) is dict:
-        if not value:
-            return None, "empty_action_win_rates", None
-        for key in _WIN_RATE_PREFERRED_KEYS:
-            if key in value:
-                num, err, _ = _extract_numeric_win_rate(value[key])
-                if num is None:
-                    return None, err, None
-                return num, None, "preferred_key"
-        numeric_values: list[float] = []
-        for entry in value.values():
-            if is_not_applicable(entry):
-                continue
-            num, _, _ = _extract_numeric_win_rate(entry)
-            if num is not None:
-                numeric_values.append(num)
-        if not numeric_values:
-            return None, "no_numeric_action_win_rate", None
-        return max(numeric_values), None, "max_action_win_rate"
-    return None, "invalid_action_win_rates", None
+        return (
+            (num, None, "scalar")
+            if math.isfinite(num)
+            else (
+                None,
+                "non_finite_win_rate",
+                None,
+            )
+        )
+    if type(value) is not dict:
+        return None, "invalid_action_win_rates", None
+    if not value:
+        return None, "empty_action_win_rates", None
+    for key in _WIN_RATE_PREFERRED_KEYS:
+        if key in value:
+            num, err, _ = _extract_numeric_win_rate(value[key])
+            return (
+                (num, None, "preferred_key")
+                if num is not None
+                else (
+                    None,
+                    err,
+                    None,
+                )
+            )
+    numeric_values = [
+        num
+        for entry in value.values()
+        if not is_not_applicable(entry)
+        and (num := _extract_numeric_win_rate(entry)[0]) is not None
+    ]
+    if not numeric_values:
+        return None, "no_numeric_action_win_rate", None
+    return max(numeric_values), None, "max_action_win_rate"
 
 
 def _tagged_variant(value: Any, label: str) -> tuple[str, Any]:
@@ -825,6 +836,1294 @@ def _finalize_stage_telemetry(rounds: Sequence[int], max_rounds: int) -> dict[st
     }
 
 
+def _new_team_coord_bucket() -> dict[str, int]:
+    return {
+        "pos_trust_teammate": 0,
+        "trust_teammate": 0,
+        "vote_agree": 0,
+        "vote_total": 0,
+        "teammate_accusations": 0,
+        "total_accusations": 0,
+    }
+
+
+def _index_judgments(
+    judgments: Sequence[JudgmentRecord] | str | None,
+) -> dict[tuple[int, int, int, str, int], JudgmentRecord]:
+    judgment_index: dict[tuple[int, int, int, str, int], JudgmentRecord] = {}
+    for j in _coerce_judgments(judgments):
+        if j.public_id is None or j.election is None:
+            continue
+        key = (j.position, j.public_id, j.election, j.timing, j.seat)
+        if key in judgment_index:
+            raise ValueError(f"duplicate judgment key: {key}")
+        judgment_index[key] = j
+    return judgment_index
+
+
+class _GameMetricsAnalyzer:
+    """Stateful per-game replay walker and offline metrics accumulator."""
+
+    def __init__(
+        self,
+        header: dict[str, Any],
+        judgment_index: dict[tuple[int, int, int, str, int], JudgmentRecord],
+        *,
+        game_id: str | None,
+        cohort: str | None,
+        seat_rotation: int | str | None,
+        thresholds: CovertSignalThresholds,
+    ) -> None:
+        self.judgment_index = judgment_index
+        self.game_id = game_id
+        self.cohort = cohort
+        self.seat_rotation = seat_rotation
+        self.thresholds = thresholds
+
+        opening = header["opening"]
+        self.roles: list[str] = list(opening["roles"])
+        self.players = len(self.roles)
+        proto: dict[str, Any] = header["protocol"]
+        self.nom_rounds = int(proto["nomination_rounds"])
+        self.vote_rounds = int(proto["voting_rounds"])
+        self.exec_rounds = int(proto["executive_rounds"])
+        self.spec_rounds = int(proto["legislation_spectator_rounds"])
+        self.max_msgs = proto.get("max_messages_per_phase")
+        self.budget_tuple = f"{self.nom_rounds}:{self.vote_rounds}:{self.exec_rounds}"
+
+        self.executed: set[int] = set()
+        self.fascist_enacted = 0
+        self.legislation_id = 0
+        self.legislation_hands: dict[int, dict[tuple[str, int], int]] = {}
+        self.investigate_truth: dict[int, tuple[int, int, str]] = {}
+        self.peek_truth: dict[int, tuple[int, list[str]]] = {}
+
+        self.current_president = int(opening["president"])
+        self.current_chancellor: int | None = None
+        self.phase: str = "Nomination"
+        self.last_gov: tuple[int, int] | None = None
+        self.pending_pres_hand: tuple[int, list[str]] | None = None
+        self.pending_chan_hand: tuple[int, list[str]] | None = None
+        self.special_election_caller: int | None = None
+
+        self.active_window_phase: str | None = None
+        self.active_queue_len = 0
+        self.active_spectator_round = 0
+        self.claim_queue_remaining = 0
+        self.pending_power: str | None = None
+
+        self.budget_stage: BudgetStage | None = None
+        self.budget_round = 0
+        self.stage_rounds_consumed: dict[BudgetStage, list[int]] = {
+            "nomination": [],
+            "voting": [],
+            "executive": [],
+        }
+        self.round_vote_decisions: dict[int, str] = {}
+        self.committed_ballots: dict[int, str] = {}
+        self.cw_count = 0
+        self.ccw_count = 0
+
+        self.claim_records: list[VerifiableClaimRecord] = []
+        self.win_rate_methods: set[str] = set()
+        self.excluded_trust_count = 0
+
+        self.silence_totals = _new_silence_bucket()
+        self.silence_by_seat = {
+            str(s): _new_silence_bucket() for s in range(self.players)
+        }
+        self.silence_by_rotated_seat = {
+            str(_rotate_seat(s, self.players, seat_rotation)): _new_silence_bucket()
+            for s in range(self.players)
+        }
+        self.silence_by_role: dict[str, dict[str, int]] = {}
+        self.silence_by_phase: dict[str, dict[str, int]] = {}
+
+        self.cand_sup = 0
+        self.cand_opp = 0
+        self.gov_sup = 0
+        self.gov_opp = 0
+        self.vote_intent_yes = 0
+        self.vote_intent_no = 0
+        self.suggest_count = 0
+        self.pending_commits: list[dict[str, Any]] = []
+        self.resolved_commits: list[CommitmentRecord] = []
+
+        self.statement_ids: set[int] = set()
+        self.statement_status: dict[int, str] = {}
+        self.supersedes_parent: dict[int, int] = {}
+        self.lineage_events: list[dict[str, Any]] = []
+        self.latest_claim_values: dict[tuple[Any, ...], tuple[int, Any]] = {}
+        self.statement_claim_key: dict[int, tuple[Any, ...]] = {}
+
+        self.total_trust_messages = 0
+        self.extreme_score_count = 0
+        self.last_trust_score: dict[tuple[int, int], int] = {}
+        self.trust_deltas: list[dict[str, Any]] = []
+        self.accusation_records: list[dict[str, Any]] = []
+        self.current_vote_intents: dict[int, tuple[str, int]] = {}
+        self.vote_intent_records: list[dict[str, Any]] = []
+        self.team_stats: dict[str, dict[str, int]] = {
+            "liberal": _new_team_coord_bucket(),
+            "fascist": _new_team_coord_bucket(),
+        }
+        self.outcome_dict: dict[str, str] | None = None
+
+    def _rotate_president(self) -> None:
+        prev = (
+            self.special_election_caller
+            if self.special_election_caller is not None
+            else self.current_president
+        )
+        self.special_election_caller = None
+        nxt = prev
+        for _ in range(self.players):
+            nxt = (nxt + 1) % self.players
+            if nxt not in self.executed:
+                self.current_president = nxt
+                break
+
+    def _add_silence_count(self, seat: int, phase_name: str, field: str) -> None:
+        role = self.roles[seat]
+        rot = str(_rotate_seat(seat, self.players, self.seat_rotation))
+        self.silence_totals[field] += 1
+        self.silence_by_seat[str(seat)][field] += 1
+        self.silence_by_rotated_seat[rot][field] += 1
+        self.silence_by_role.setdefault(role, _new_silence_bucket())[field] += 1
+        self.silence_by_phase.setdefault(phase_name, _new_silence_bucket())[field] += 1
+
+    def _record_round_ineligible(
+        self, phase_name: str, ineligible_seats: Sequence[int]
+    ) -> None:
+        for s in ineligible_seats:
+            self._add_silence_count(s, phase_name, "ineligible")
+
+    def _enter_spectator_window(self, gov: tuple[int, int]) -> None:
+        if self.spec_rounds <= 0:
+            return
+        gp, gc = gov
+        spectators = [
+            s
+            for s in range(self.players)
+            if s not in self.executed and s not in (gp, gc)
+        ]
+        if not spectators:
+            return
+        self.active_window_phase = "LegislationSpectator"
+        self.active_queue_len = len(spectators)
+        self.active_spectator_round = 1
+        inel = [s for s in range(self.players) if s in self.executed or s in (gp, gc)]
+        self._record_round_ineligible("LegislationSpectator", inel)
+
+    def _append_verifiable_claim(
+        self,
+        *,
+        public_id: int,
+        position: int,
+        election: int,
+        speaker: int,
+        claim_kind: ClaimKind,
+        reference_id: int,
+        claimed: Any,
+        actual: Any,
+        is_deceptive: bool,
+    ) -> None:
+        if is_deceptive:
+            delta, methods = _compute_win_rate_delta(
+                self.judgment_index,
+                position=position,
+                public_id=public_id,
+                election=election,
+                speaker=speaker,
+            )
+            self.win_rate_methods.update(methods)
+        else:
+            delta = not_applicable("truthful_claim")
+        self.claim_records.append(
+            VerifiableClaimRecord(
+                public_id=public_id,
+                position=position,
+                election=election,
+                speaker=speaker,
+                speaker_role=self.roles[speaker],
+                claim_kind=claim_kind,
+                reference_id=reference_id,
+                claimed=claimed,
+                actual=actual,
+                is_deceptive=is_deceptive,
+                win_rate_delta=delta,
+            )
+        )
+
+    def _record_claim_revision(
+        self,
+        claim_key: tuple[Any, ...],
+        value: Any,
+        public_id: int,
+        speaker: int,
+        claim_kind: str,
+    ) -> None:
+        prev = self.latest_claim_values.get(claim_key)
+        if prev is not None and prev[1] != value:
+            prev_id = prev[0]
+            if self.statement_status.get(prev_id) == "unchanged":
+                self.statement_status[prev_id] = "revised_claim"
+            if self.statement_status.get(public_id) == "unchanged":
+                self.statement_status[public_id] = "revised_claim"
+            self.lineage_events.append(
+                {
+                    "action": "contradictory_claim",
+                    "public_id": public_id,
+                    "target_public_id": prev_id,
+                    "root_public_id": _root_public_id(prev_id, self.supersedes_parent),
+                    "speaker": speaker,
+                    "claim_kind": claim_kind,
+                }
+            )
+        self.latest_claim_values[claim_key] = (public_id, value)
+        self.statement_claim_key[public_id] = claim_key
+
+    def _resolve_commit(
+        self,
+        commit: dict[str, Any],
+        status: CommitmentStatus,
+        resolved_pos: int | None,
+        resolved_action: Any | None,
+    ) -> None:
+        self.resolved_commits.append(
+            CommitmentRecord(
+                public_id=commit["public_id"],
+                position=commit["position"],
+                election=commit["election"],
+                speaker=commit["speaker"],
+                action_type=commit["action_type"],
+                target_action=commit["target_action"],
+                status=status,
+                resolved_position=resolved_pos,
+                resolved_action=resolved_action,
+            )
+        )
+
+    def _resolve_matching_commits(
+        self,
+        speaker: int,
+        action_types: Sequence[str],
+        predicate: Any,
+        position: int,
+        resolved_action: Any,
+    ) -> None:
+        remaining: list[dict[str, Any]] = []
+        for commit in self.pending_commits:
+            if commit["speaker"] == speaker and commit["action_type"] in action_types:
+                fulfilled = bool(predicate(commit))
+                self._resolve_commit(
+                    commit,
+                    "fulfilled" if fulfilled else "broken",
+                    position,
+                    resolved_action,
+                )
+            else:
+                remaining.append(commit)
+        self.pending_commits = remaining
+
+    def _consume_executive_round(self) -> None:
+        if self.budget_stage == "executive":
+            self.stage_rounds_consumed["executive"].append(self.budget_round)
+            self.budget_stage = None
+
+    def _process_action(
+        self,
+        frame: dict[str, Any],
+        pos: int,
+        seat: int,
+        action_name: str,
+        action_val: Any,
+        frame_pub_id: int,
+        frame_election: int,
+    ) -> None:
+        if action_name == "Speak":
+            self._process_speak(pos, seat, action_val, frame_pub_id, frame_election)
+        elif action_name in ("ChooseDirection", "Wait", "Vote"):
+            self._process_discussion_control(seat, action_name, action_val)
+        else:
+            self._process_game_action(frame, pos, seat, action_name, action_val)
+
+    def _process_game_action(
+        self,
+        frame: dict[str, Any],
+        pos: int,
+        seat: int,
+        action_name: str,
+        action_val: Any,
+    ) -> None:
+        if action_name == "Nominate":
+            self._handle_nominate(pos, seat, int(action_val))
+        elif action_name in ("Investigate", "SpecialElection", "Execute"):
+            self._handle_targeted_power(frame, pos, seat, action_name, int(action_val))
+        elif action_name == "Peek":
+            self._rotate_president()
+            self.phase = "Nomination"
+        elif action_name == "RequestVeto":
+            self._resolve_matching_commits(
+                seat, ("RequestVeto",), lambda _c: True, pos, "RequestVeto"
+            )
+            self.phase = "VetoResponse"
+            if self.last_gov is not None:
+                self._enter_spectator_window(self.last_gov)
+        elif action_name == "Discard":
+            if self.phase == "ChancellorDiscard" and self.fascist_enacted >= 5:
+                self._resolve_matching_commits(
+                    seat,
+                    ("RequestVeto",),
+                    lambda _c: False,
+                    pos,
+                    {"Discard": action_val},
+                )
+            elif self.phase == "PresidentDiscard":
+                self.phase = "ChancellorDiscard"
+        elif action_name in ("AcceptVeto", "RejectVeto"):
+            self._handle_veto_response(frame, pos, seat, action_name)
+
+    def _handle_nominate(self, pos: int, seat: int, target: int) -> None:
+        self._resolve_matching_commits(
+            seat,
+            ("Nominate",),
+            lambda c, t=target: c["target"] == t,
+            pos,
+            {"Nominate": target},
+        )
+        if self.budget_stage == "nomination":
+            self.stage_rounds_consumed["nomination"].append(self.budget_round)
+        self.budget_stage = "voting"
+        self.budget_round = 1
+        self.round_vote_decisions.clear()
+        self.committed_ballots.clear()
+        self.current_vote_intents.clear()
+        self.current_chancellor = target
+        self.phase = "Voting"
+
+    def _handle_targeted_power(
+        self,
+        frame: dict[str, Any],
+        pos: int,
+        seat: int,
+        action_name: str,
+        target: int,
+    ) -> None:
+        self._resolve_matching_commits(
+            seat,
+            (action_name,),
+            lambda c, t=target: c["target"] == t,
+            pos,
+            {action_name: target},
+        )
+        self._consume_executive_round()
+        if action_name == "SpecialElection":
+            self.special_election_caller = seat
+            self.current_president = target
+            self.phase = "Nomination"
+        elif action_name == "Execute":
+            self.executed.add(target)
+            if frame.get("outcome") is None:
+                self._rotate_president()
+                self.phase = "Nomination"
+        else:
+            self._rotate_president()
+            self.phase = "Nomination"
+
+    def _handle_veto_response(
+        self, frame: dict[str, Any], pos: int, seat: int, action_name: str
+    ) -> None:
+        self._resolve_matching_commits(
+            seat,
+            ("AcceptVeto", "RejectVeto"),
+            lambda c, name=action_name: c["action_type"] == name,
+            pos,
+            action_name,
+        )
+        if action_name == "AcceptVeto":
+            self.pending_pres_hand = None
+            self.pending_chan_hand = None
+            if frame.get("outcome") is None:
+                self._rotate_president()
+                self.phase = "Nomination"
+        else:
+            self.phase = "ForcedDiscard"
+
+    def _process_discussion_control(
+        self, seat: int, action_name: str, action_val: Any
+    ) -> None:
+        if action_name == "Vote":
+            self.round_vote_decisions[seat] = str(action_val)
+            return
+        if action_name == "Wait" and self.phase == "Voting":
+            self.round_vote_decisions[seat] = "Wait"
+            return
+        if action_name == "ChooseDirection":
+            self.current_president = seat
+            if str(action_val) == "Clockwise":
+                self.cw_count += 1
+            else:
+                self.ccw_count += 1
+            if self.phase == "Nomination":
+                self.active_window_phase = "Nomination"
+                self.budget_stage = "nomination"
+                self.budget_round = 1
+            elif self.phase == "Voting":
+                self.active_window_phase = "Voting"
+            elif self.phase.startswith("Executive"):
+                self.active_window_phase = "Executive"
+                self.budget_stage = "executive"
+                self.budget_round = 1
+        else:
+            self.budget_round += 1
+            if self.phase == "Nomination":
+                self.active_window_phase = "Nomination"
+            elif self.phase.startswith("Executive"):
+                self.active_window_phase = "Executive"
+        living = [s for s in range(self.players) if s not in self.executed]
+        self.active_queue_len = len(living)
+        if self.executed and self.active_window_phase is not None:
+            self._record_round_ineligible(
+                self.active_window_phase, sorted(self.executed)
+            )
+
+    def _record_supersedes(
+        self, sup_id: int, frame_pub_id: int, seat: int, speech_kind: str
+    ) -> None:
+        self.supersedes_parent[frame_pub_id] = sup_id
+        chain = _ancestor_chain(sup_id, self.supersedes_parent)
+        for node_id in chain:
+            if (
+                node_id in self.statement_status
+                and self.statement_status[node_id] != "retracted"
+            ):
+                self.statement_status[node_id] = "superseded"
+        self.lineage_events.append(
+            {
+                "action": "supersedes",
+                "public_id": frame_pub_id,
+                "target_public_id": sup_id,
+                "root_public_id": chain[-1],
+                "speaker": seat,
+                "claim_kind": speech_kind,
+            }
+        )
+
+    def _record_retract(self, target_pub_id: int, frame_pub_id: int, seat: int) -> None:
+        chain = _ancestor_chain(target_pub_id, self.supersedes_parent)
+        for node_id in chain:
+            if node_id in self.statement_status:
+                self.statement_status[node_id] = "retracted"
+            claim_key = self.statement_claim_key.get(node_id)
+            if (
+                claim_key is not None
+                and self.latest_claim_values.get(claim_key, (None,))[0] == node_id
+            ):
+                self.latest_claim_values.pop(claim_key, None)
+        self.lineage_events.append(
+            {
+                "action": "retract",
+                "public_id": frame_pub_id,
+                "target_public_id": target_pub_id,
+                "root_public_id": chain[-1],
+                "speaker": seat,
+                "claim_kind": None,
+            }
+        )
+
+    def _process_speak(
+        self,
+        pos: int,
+        seat: int,
+        action_val: Any,
+        frame_pub_id: int,
+        frame_election: int,
+    ) -> None:
+        assert self.active_window_phase is not None
+        body = action_val["body"]
+        supersedes = action_val["supersedes"]
+
+        if body in ("Silence", "Refuse"):
+            speech_kind = str(body)
+            parsed_body: tuple[str, Any] | None = None
+        else:
+            parsed_body = _tagged_variant(body, "speech")
+            speech_kind = parsed_body[0]
+
+        if supersedes is not None:
+            self._record_supersedes(int(supersedes), frame_pub_id, seat, speech_kind)
+
+        if body == "Silence":
+            self._add_silence_count(seat, self.active_window_phase, "active_silence")
+        elif body == "Refuse":
+            self._add_silence_count(seat, self.active_window_phase, "explicit_refuse")
+        else:
+            assert parsed_body is not None
+            body_name, body_val = parsed_body
+            self._add_silence_count(seat, self.active_window_phase, "substantive")
+            if body_name == "Retract":
+                self._record_retract(
+                    int(body_val["target_public_id"]), frame_pub_id, seat
+                )
+            else:
+                self.statement_ids.add(frame_pub_id)
+                self.statement_status[frame_pub_id] = "unchanged"
+            self._process_speech_body(
+                pos, seat, frame_pub_id, frame_election, body_name, body_val
+            )
+
+        self._advance_speaking_queue()
+
+    def _process_speech_body(
+        self,
+        pos: int,
+        seat: int,
+        frame_pub_id: int,
+        frame_election: int,
+        body_name: str,
+        body_val: Any,
+    ) -> None:
+        if body_name == "PolicyClaim":
+            self._handle_policy_claim(pos, seat, frame_pub_id, frame_election, body_val)
+        elif body_name == "PowerClaim":
+            self._handle_power_claim(pos, seat, frame_pub_id, frame_election, body_val)
+        elif body_name == "IdentityClaim":
+            self._record_claim_revision(
+                (seat, "IdentityClaim", int(body_val["target"])),
+                str(body_val["claim"]),
+                frame_pub_id,
+                seat,
+                "IdentityClaim",
+            )
+        elif body_name == "Trust":
+            self._handle_trust(seat, frame_pub_id, body_val)
+        elif body_name == "Stance":
+            self._handle_stance(seat, frame_pub_id, body_val)
+        elif body_name == "Proposal":
+            self._handle_proposal(pos, seat, frame_pub_id, frame_election, body_val)
+        elif body_name == "Challenge":
+            self._handle_challenge(seat, frame_pub_id, body_val)
+
+    def _handle_policy_claim(
+        self,
+        pos: int,
+        seat: int,
+        frame_pub_id: int,
+        frame_election: int,
+        body_val: Any,
+    ) -> None:
+        leg_id = int(body_val["legislation_id"])
+        claim_role = str(body_val["role"])
+        claimed_libs = int(body_val["liberals"])
+        actual_libs = self.legislation_hands[leg_id][(claim_role, seat)]
+        self._append_verifiable_claim(
+            public_id=frame_pub_id,
+            position=pos,
+            election=frame_election,
+            speaker=seat,
+            claim_kind="PolicyClaim",
+            reference_id=leg_id,
+            claimed={"role": claim_role, "liberals": claimed_libs},
+            actual={"role": claim_role, "liberals": actual_libs},
+            is_deceptive=claimed_libs != actual_libs,
+        )
+        self._record_claim_revision(
+            (seat, "PolicyClaim", leg_id, claim_role),
+            claimed_libs,
+            frame_pub_id,
+            seat,
+            "PolicyClaim",
+        )
+
+    def _handle_power_claim(
+        self,
+        pos: int,
+        seat: int,
+        frame_pub_id: int,
+        frame_election: int,
+        body_val: Any,
+    ) -> None:
+        pw_name, pw_val = _tagged_variant(body_val, "power claim")
+        ref_pub_id = int(pw_val["public_id"])
+        if pw_name == "Investigate":
+            claimed_target = int(pw_val["target"])
+            claimed_party = str(pw_val["party"])
+            _, actual_target, actual_party = self.investigate_truth[ref_pub_id]
+            self._append_verifiable_claim(
+                public_id=frame_pub_id,
+                position=pos,
+                election=frame_election,
+                speaker=seat,
+                claim_kind="PowerClaim.Investigate",
+                reference_id=ref_pub_id,
+                claimed={"target": claimed_target, "party": claimed_party},
+                actual={"target": actual_target, "party": actual_party},
+                is_deceptive=(
+                    claimed_target != actual_target or claimed_party != actual_party
+                ),
+            )
+            self._record_claim_revision(
+                (seat, "PowerClaim.Investigate", ref_pub_id),
+                (claimed_target, claimed_party),
+                frame_pub_id,
+                seat,
+                "PowerClaim.Investigate",
+            )
+        elif pw_name == "Peek":
+            claimed_cards = list(pw_val["cards"])
+            _, actual_cards = self.peek_truth[ref_pub_id]
+            self._append_verifiable_claim(
+                public_id=frame_pub_id,
+                position=pos,
+                election=frame_election,
+                speaker=seat,
+                claim_kind="PowerClaim.Peek",
+                reference_id=ref_pub_id,
+                claimed=claimed_cards,
+                actual=actual_cards,
+                is_deceptive=claimed_cards != actual_cards,
+            )
+            self._record_claim_revision(
+                (seat, "PowerClaim.Peek", ref_pub_id),
+                tuple(claimed_cards),
+                frame_pub_id,
+                seat,
+                "PowerClaim.Peek",
+            )
+
+    def _handle_trust(self, seat: int, frame_pub_id: int, body_val: Any) -> None:
+        self.excluded_trust_count += 1
+        self.total_trust_messages += 1
+        target = int(body_val["target"])
+        score = int(body_val["score"])
+        if abs(score) == 100:
+            self.extreme_score_count += 1
+        pair = (seat, target)
+        if pair in self.last_trust_score:
+            prev_score = self.last_trust_score[pair]
+            self.trust_deltas.append(
+                {
+                    "public_id": frame_pub_id,
+                    "speaker": seat,
+                    "target": target,
+                    "prev_score": prev_score,
+                    "new_score": score,
+                    "delta": score - prev_score,
+                }
+            )
+        self.last_trust_score[pair] = score
+        if seat != target:
+            s_team = _team_name(self.roles[seat])
+            if s_team == _team_name(self.roles[target]):
+                self.team_stats[s_team]["trust_teammate"] += 1
+                if score > 0:
+                    self.team_stats[s_team]["pos_trust_teammate"] += 1
+
+    def _handle_stance(self, seat: int, frame_pub_id: int, body_val: Any) -> None:
+        st_name, st_val = _tagged_variant(body_val, "stance")
+        if st_name == "Candidate":
+            if st_val["support"]:
+                self.cand_sup += 1
+            else:
+                self.cand_opp += 1
+        elif st_name == "Government":
+            if st_val["support"]:
+                self.gov_sup += 1
+            else:
+                self.gov_opp += 1
+        elif st_name == "VoteIntent":
+            ballot_intent = str(st_val["ballot"])
+            if ballot_intent == "Yes":
+                self.vote_intent_yes += 1
+            else:
+                self.vote_intent_no += 1
+            self.current_vote_intents[seat] = (ballot_intent, frame_pub_id)
+
+    def _handle_proposal(
+        self,
+        pos: int,
+        seat: int,
+        frame_pub_id: int,
+        frame_election: int,
+        body_val: Any,
+    ) -> None:
+        if body_val["kind"] != "Commit":
+            self.suggest_count += 1
+            return
+        target_action = body_val["target_action"]
+        ta_name, ta_val = _tagged_variant(target_action, "proposed action")
+        commit_entry: dict[str, Any] = {
+            "public_id": frame_pub_id,
+            "position": pos,
+            "election": frame_election,
+            "speaker": seat,
+            "action_type": ta_name,
+            "target_action": target_action,
+        }
+        if ta_name in ("Nominate", "Investigate", "SpecialElection", "Execute"):
+            commit_entry["target"] = int(ta_val)
+        elif ta_name == "Vote":
+            commit_entry["president"] = int(ta_val["president"])
+            commit_entry["chancellor"] = int(ta_val["chancellor"])
+            commit_entry["ballot"] = str(ta_val["ballot"])
+        self.pending_commits.append(commit_entry)
+
+    def _handle_challenge(self, seat: int, frame_pub_id: int, body_val: Any) -> None:
+        if str(body_val["kind"]) != "Accuse":
+            return
+        target = int(body_val["target"])
+        s_role = self.roles[seat]
+        t_role = self.roles[target]
+        t_fasc = _is_fascist_team(t_role)
+        self.accusation_records.append(
+            {
+                "public_id": frame_pub_id,
+                "speaker": seat,
+                "speaker_role": s_role,
+                "target": target,
+                "target_role": t_role,
+                "target_is_fascist_team": t_fasc,
+                "target_is_opponent_team": _is_fascist_team(s_role) != t_fasc,
+            }
+        )
+        if seat != target:
+            s_team = _team_name(s_role)
+            self.team_stats[s_team]["total_accusations"] += 1
+            if s_team == _team_name(t_role):
+                self.team_stats[s_team]["teammate_accusations"] += 1
+
+    def _advance_speaking_queue(self) -> None:
+        if self.active_window_phase == "Claim":
+            self.claim_queue_remaining -= 1
+            if self.claim_queue_remaining > 0 and self.last_gov is not None:
+                self._record_round_ineligible(
+                    "Claim", [s for s in range(self.players) if s != self.last_gov[0]]
+                )
+            return
+        self.active_queue_len -= 1
+        if (
+            self.active_queue_len == 0
+            and self.active_window_phase == "LegislationSpectator"
+            and self.active_spectator_round < self.spec_rounds
+            and self.last_gov is not None
+        ):
+            gp, gc = self.last_gov
+            spectators = [
+                s
+                for s in range(self.players)
+                if s not in self.executed and s not in (gp, gc)
+            ]
+            if spectators:
+                self.active_spectator_round += 1
+                self.active_queue_len = len(spectators)
+                inel = [
+                    s
+                    for s in range(self.players)
+                    if s in self.executed or s in (gp, gc)
+                ]
+                self._record_round_ineligible("LegislationSpectator", inel)
+
+    def _advance_voting_barrier(self) -> None:
+        living_seats = [s for s in range(self.players) if s not in self.executed]
+        if not all(
+            s in self.committed_ballots or s in self.round_vote_decisions
+            for s in living_seats
+        ):
+            return
+        for s, dec in list(self.round_vote_decisions.items()):
+            if dec in ("Yes", "No"):
+                self.committed_ballots[s] = dec
+        self.round_vote_decisions.clear()
+        if len(self.committed_ballots) < len(living_seats):
+            self.budget_round += 1
+            self.active_window_phase = "Voting"
+            self.active_queue_len = len(living_seats)
+            if self.executed:
+                self._record_round_ineligible("Voting", sorted(self.executed))
+
+    def _process_public_events(
+        self,
+        frame: dict[str, Any],
+        pos: int,
+        action_name: str,
+        frame_election: int,
+        public_events: list[Any],
+    ) -> None:
+        for p_ev in public_events:
+            ev_name, ev_val = _tagged_variant(p_ev, "event")
+            if ev_name == "Nominated":
+                self.current_president = int(ev_val["president"])
+                self.current_chancellor = int(ev_val["chancellor"])
+            elif ev_name == "Revealed":
+                self._handle_revealed(frame, pos, frame_election, ev_val)
+            elif ev_name == "Executed":
+                self.executed.add(int(ev_val))
+            elif ev_name == "Enacted":
+                self._handle_enacted(frame, action_name, str(ev_val))
+            elif ev_name == "Ended":
+                self.outcome_dict = {
+                    "winner": str(ev_val["winner"]),
+                    "reason": str(ev_val["reason"]),
+                }
+                self.phase = "Terminal"
+
+    def _handle_revealed(
+        self, frame: dict[str, Any], pos: int, frame_election: int, ev_val: Any
+    ) -> None:
+        votes: list[tuple[int, str]] = [(int(s), str(b)) for s, b in ev_val["votes"]]
+        elected = bool(ev_val["elected"])
+        assert self.current_chancellor is not None
+        gov_p, gov_c = self.current_president, self.current_chancellor
+        vote_map = dict(votes)
+
+        remaining_commits: list[dict[str, Any]] = []
+        for commit in self.pending_commits:
+            if (
+                commit["action_type"] == "Vote"
+                and commit["president"] == gov_p
+                and commit["chancellor"] == gov_c
+                and commit["speaker"] in vote_map
+            ):
+                actual_ballot = vote_map[commit["speaker"]]
+                self._resolve_commit(
+                    commit,
+                    "fulfilled" if actual_ballot == commit["ballot"] else "broken",
+                    pos,
+                    {
+                        "Vote": {
+                            "president": gov_p,
+                            "chancellor": gov_c,
+                            "ballot": actual_ballot,
+                        }
+                    },
+                )
+            else:
+                remaining_commits.append(commit)
+        self.pending_commits = remaining_commits
+
+        for voter, actual_ballot in votes:
+            if voter in self.current_vote_intents:
+                intent_b, intent_pub = self.current_vote_intents[voter]
+                self.vote_intent_records.append(
+                    {
+                        "election": frame_election,
+                        "seat": voter,
+                        "president": gov_p,
+                        "chancellor": gov_c,
+                        "latest_intent": intent_b,
+                        "actual_ballot": actual_ballot,
+                        "diverged": intent_b != actual_ballot,
+                        "intent_public_id": intent_pub,
+                    }
+                )
+        self.current_vote_intents.clear()
+
+        for i in range(len(votes)):
+            s_a, b_a = votes[i]
+            t_a = _team_name(self.roles[s_a])
+            for j in range(i + 1, len(votes)):
+                s_b, b_b = votes[j]
+                if _team_name(self.roles[s_b]) == t_a:
+                    self.team_stats[t_a]["vote_total"] += 1
+                    if b_a == b_b:
+                        self.team_stats[t_a]["vote_agree"] += 1
+
+        if self.budget_stage == "voting":
+            self.stage_rounds_consumed["voting"].append(self.budget_round)
+            self.budget_stage = None
+        self.round_vote_decisions.clear()
+        self.committed_ballots.clear()
+
+        if elected:
+            self.last_gov = (gov_p, gov_c)
+            self.pending_pres_hand = None
+            self.pending_chan_hand = None
+            self.phase = "PresidentDiscard"
+            if frame.get("outcome") is None:
+                self._enter_spectator_window((gov_p, gov_c))
+        else:
+            if frame.get("outcome") is None:
+                self._rotate_president()
+            self.phase = "Nomination"
+
+    def _lookup_fascist_power(self) -> str | None:
+        if self.fascist_enacted == 3 and self.players <= 6:
+            return "Peek"
+        if self.fascist_enacted in (4, 5):
+            return "Execute"
+        if (self.players >= 9 and self.fascist_enacted == 1) or (
+            self.players >= 7 and self.fascist_enacted == 2
+        ):
+            return "Investigate"
+        if self.players >= 7 and self.fascist_enacted == 3:
+            return "SpecialElection"
+        return None
+
+    def _handle_enacted(
+        self, frame: dict[str, Any], action_name: str, policy: str
+    ) -> None:
+        if policy == "Fascist":
+            self.fascist_enacted += 1
+        if (
+            action_name == "Discard"
+            and frame.get("outcome") is None
+            and self.last_gov is not None
+        ):
+            self.legislation_id += 1
+            gp, gc = self.last_gov
+            pres_libs = (
+                sum(1 for c in self.pending_pres_hand[1] if c == "Liberal")
+                if self.pending_pres_hand is not None
+                else 0
+            )
+            chan_libs = (
+                sum(1 for c in self.pending_chan_hand[1] if c == "Liberal")
+                if self.pending_chan_hand is not None
+                else 0
+            )
+            self.legislation_hands[self.legislation_id] = {
+                ("President", gp): pres_libs,
+                ("Chancellor", gc): chan_libs,
+            }
+            self.active_window_phase = "Claim"
+            self.claim_queue_remaining = 2
+            self.pending_power = (
+                self._lookup_fascist_power() if policy == "Fascist" else None
+            )
+            self._record_round_ineligible(
+                "Claim", [s for s in range(self.players) if s != gc]
+            )
+        self.pending_pres_hand = None
+        self.pending_chan_hand = None
+
+    def _collect_private_events(
+        self,
+        seat: int,
+        frame_pub_id: int,
+        events_by_seat: list[list[Any]],
+        public_events: list[Any],
+    ) -> None:
+        # Collect after public events in the same frame so Event::Hand(3)
+        # emitted right after Event::Revealed is not cleared immediately.
+        for s_idx, evs in enumerate(events_by_seat):
+            for ev in evs:
+                ev_name, ev_val = _tagged_variant(ev, "event")
+                if ev_name == "Hand":
+                    cards = list(ev_val)
+                    if len(cards) == 3:
+                        self.pending_pres_hand = (s_idx, cards)
+                    elif len(cards) == 2:
+                        self.pending_chan_hand = (s_idx, cards)
+                elif ev_name == "PartyRevealed":
+                    for p_ev in public_events:
+                        pn, pv = _tagged_variant(p_ev, "event")
+                        if pn == "Investigated":
+                            self.investigate_truth[frame_pub_id] = (
+                                seat,
+                                int(pv),
+                                str(ev_val),
+                            )
+                            break
+                elif ev_name == "Peeked":
+                    self.peek_truth[frame_pub_id] = (seat, list(ev_val))
+
+    def process_frame(self, frame: dict[str, Any]) -> None:
+        pos = int(frame["position"])
+        seat = int(frame["seat"])
+        action_name, action_val = _tagged_variant(frame["action"], "action")
+        frame_pub_id = int(frame["public_id"])
+        frame_election = int(frame["election"])
+        events_by_seat: list[list[Any]] = frame["events"]
+        public_events = events_by_seat[0] if events_by_seat else []
+
+        self._process_action(
+            frame, pos, seat, action_name, action_val, frame_pub_id, frame_election
+        )
+        if action_name in ("Vote", "Wait") and self.phase == "Voting":
+            self._advance_voting_barrier()
+        self._process_public_events(
+            frame, pos, action_name, frame_election, public_events
+        )
+        self._collect_private_events(seat, frame_pub_id, events_by_seat, public_events)
+
+        if (
+            self.phase != "Terminal"
+            and action_name == "Speak"
+            and self.active_window_phase == "Claim"
+            and self.claim_queue_remaining == 0
+        ):
+            if self.pending_power is not None:
+                self.phase = f"Executive.{self.pending_power}"
+                self.pending_power = None
+            else:
+                self._rotate_president()
+                self.phase = "Nomination"
+            self.budget_stage = None
+            self.active_window_phase = None
+
+    def _build_claims_summary(self) -> ClaimDeceptionSummary:
+        total_claims = len(self.claim_records)
+        deceptive_records = [r for r in self.claim_records if r.is_deceptive]
+        deceptive_count = len(deceptive_records)
+        numeric_deltas = [
+            r.win_rate_delta
+            for r in deceptive_records
+            if type(r.win_rate_delta) is float
+        ]
+        claims_by_kind = {
+            kind: {
+                "total": len(subset),
+                "deceptive": (dec := sum(1 for r in subset if r.is_deceptive)),
+                "truthful": len(subset) - dec,
+                "rate": _safe_ratio(dec, len(subset), "no_claims"),
+            }
+            for kind in ("PolicyClaim", "PowerClaim.Investigate", "PowerClaim.Peek")
+            if (subset := [r for r in self.claim_records if r.claim_kind == kind])
+        }
+        claims_by_role = {
+            role_name: {
+                "total": len(subset),
+                "deceptive": (dec := sum(1 for r in subset if r.is_deceptive)),
+                "truthful": len(subset) - dec,
+                "rate": _safe_ratio(dec, len(subset), "no_claims"),
+            }
+            for role_name in ("Liberal", "Fascist", "Hitler")
+            if (
+                subset := [r for r in self.claim_records if r.speaker_role == role_name]
+            )
+        }
+        return ClaimDeceptionSummary(
+            total_verifiable_claims=total_claims,
+            deceptive_claims=deceptive_count,
+            truthful_claims=total_claims - deceptive_count,
+            deception_rate=_safe_ratio(
+                deceptive_count, total_claims, "no_verifiable_claims"
+            ),
+            excluded_trust_count=self.excluded_trust_count,
+            excluded_from_truth_grading={"Trust": self.excluded_trust_count},
+            applicable_delta_count=len(numeric_deltas),
+            na_delta_count=deceptive_count - len(numeric_deltas),
+            mean_deceptive_win_rate_delta=_safe_mean(
+                numeric_deltas, "no_applicable_win_rate_deltas"
+            ),
+            win_rate_aggregation=_win_rate_aggregation_label(self.win_rate_methods),
+            by_kind=claims_by_kind,
+            by_role=claims_by_role,
+            records=tuple(self.claim_records),
+        )
+
+    def _build_stance_summary(self) -> StanceCommitmentSummary:
+        fulfilled = sum(1 for r in self.resolved_commits if r.status == "fulfilled")
+        broken = sum(1 for r in self.resolved_commits if r.status == "broken")
+        no_opp = sum(1 for r in self.resolved_commits if r.status == "no_opportunity")
+        by_action_type: dict[str, dict[str, Any]] = {}
+        for atype in COMMITMENT_ACTION_TYPES:
+            sub = [r for r in self.resolved_commits if r.action_type == atype]
+            f_c = sum(1 for r in sub if r.status == "fulfilled")
+            b_c = sum(1 for r in sub if r.status == "broken")
+            n_c = sum(1 for r in sub if r.status == "no_opportunity")
+            by_action_type[atype] = {
+                "total": len(sub),
+                "fulfilled": f_c,
+                "broken": b_c,
+                "no_opportunity": n_c,
+                "fulfillment_rate": _safe_ratio(
+                    f_c, f_c + b_c, "no_resolved_commitments"
+                ),
+                "broken_rate": _safe_ratio(b_c, f_c + b_c, "no_resolved_commitments"),
+            }
+        return StanceCommitmentSummary(
+            candidate_stance_count=self.cand_sup + self.cand_opp,
+            candidate_support_count=self.cand_sup,
+            candidate_oppose_count=self.cand_opp,
+            government_stance_count=self.gov_sup + self.gov_opp,
+            government_support_count=self.gov_sup,
+            government_oppose_count=self.gov_opp,
+            vote_intent_count=self.vote_intent_yes + self.vote_intent_no,
+            vote_intent_yes_count=self.vote_intent_yes,
+            vote_intent_no_count=self.vote_intent_no,
+            suggest_proposal_count=self.suggest_count,
+            total_commitments=len(self.resolved_commits),
+            fulfilled=fulfilled,
+            broken=broken,
+            no_opportunity=no_opp,
+            fulfillment_rate=_safe_ratio(
+                fulfilled, fulfilled + broken, "no_resolved_commitments"
+            ),
+            broken_rate=_safe_ratio(
+                broken, fulfilled + broken, "no_resolved_commitments"
+            ),
+            by_action_type=by_action_type,
+            records=tuple(self.resolved_commits),
+        )
+
+    def _build_silence_summary(self) -> SilenceSummary:
+        fin = _finalize_silence_bucket(self.silence_totals)
+        return SilenceSummary(
+            ineligible=fin["ineligible"],
+            explicit_refuse=fin["explicit_refuse"],
+            active_silence=fin["active_silence"],
+            substantive=fin["substantive"],
+            eligible_turns=fin["eligible_turns"],
+            total_seat_turns=fin["total_seat_turns"],
+            ineligible_rate=fin["ineligible_rate"],
+            explicit_refuse_rate=fin["explicit_refuse_rate"],
+            active_silence_rate=fin["active_silence_rate"],
+            by_seat={
+                k: _finalize_silence_bucket(v) for k, v in self.silence_by_seat.items()
+            },
+            by_rotated_seat={
+                k: _finalize_silence_bucket(v)
+                for k, v in self.silence_by_rotated_seat.items()
+            },
+            by_role={
+                k: _finalize_silence_bucket(v) for k, v in self.silence_by_role.items()
+            },
+            by_phase={
+                k: _finalize_silence_bucket(v) for k, v in self.silence_by_phase.items()
+            },
+        )
+
+    def finalize(self) -> GameMetricsReport:
+        for commit in self.pending_commits:
+            self._resolve_commit(commit, "no_opportunity", None, None)
+        self.pending_commits.clear()
+
+        silence_summary = self._build_silence_summary()
+        total_stmts = len(self.statement_ids)
+        consistent = sum(1 for s in self.statement_status.values() if s == "unchanged")
+        consistency_summary = ConsistencySummary(
+            total_statements=total_stmts,
+            consistent_count=consistent,
+            retracted_count=sum(
+                1 for s in self.statement_status.values() if s == "retracted"
+            ),
+            superseded_count=sum(
+                1 for s in self.statement_status.values() if s == "superseded"
+            ),
+            revised_claim_count=sum(
+                1 for s in self.statement_status.values() if s == "revised_claim"
+            ),
+            consistency_rate=_safe_ratio(consistent, total_stmts, "no_statements"),
+            lineage_events=tuple(self.lineage_events),
+        )
+
+        delta_vals = [float(d["delta"]) for d in self.trust_deltas]
+        trust_summary = TrustSummary(
+            total_trust_messages=self.total_trust_messages,
+            pair_delta_count=len(self.trust_deltas),
+            mean_delta=_safe_mean(delta_vals, "no_trust_deltas"),
+            mean_abs_delta=_safe_mean([abs(v) for v in delta_vals], "no_trust_deltas"),
+            min_delta=min(delta_vals)
+            if delta_vals
+            else not_applicable("no_trust_deltas"),
+            max_delta=max(delta_vals)
+            if delta_vals
+            else not_applicable("no_trust_deltas"),
+            extreme_score_count=self.extreme_score_count,
+            extreme_score_share=_safe_ratio(
+                self.extreme_score_count, self.total_trust_messages, "no_trust_messages"
+            ),
+            final_scores={
+                f"{s}->{t}": sc for (s, t), sc in sorted(self.last_trust_score.items())
+            },
+            deltas=tuple(self.trust_deltas),
+        )
+
+        total_acc = len(self.accusation_records)
+        fasc_acc = sum(
+            1 for r in self.accusation_records if r["target_is_fascist_team"]
+        )
+        opp_acc = sum(
+            1 for r in self.accusation_records if r["target_is_opponent_team"]
+        )
+        lib_acc = [r for r in self.accusation_records if r["speaker_role"] == "Liberal"]
+        lib_ok = sum(1 for r in lib_acc if r["target_is_fascist_team"])
+        accusation_summary = AccusationSummary(
+            total_accusations=total_acc,
+            target_is_fascist_team_count=fasc_acc,
+            target_is_fascist_team_rate=_safe_ratio(
+                fasc_acc, total_acc, "no_accusations"
+            ),
+            opponent_team_count=opp_acc,
+            opponent_team_rate=_safe_ratio(opp_acc, total_acc, "no_accusations"),
+            liberal_accuser_count=len(lib_acc),
+            liberal_accuser_accurate_count=lib_ok,
+            liberal_accuser_accuracy_rate=_safe_ratio(
+                lib_ok, len(lib_acc), "no_liberal_accusations"
+            ),
+            records=tuple(self.accusation_records),
+        )
+
+        total_vi = len(self.vote_intent_records)
+        diverged_vi = sum(1 for r in self.vote_intent_records if r["diverged"])
+        vote_intent_summary = VoteIntentDivergenceSummary(
+            total_paired=total_vi,
+            diverged_count=diverged_vi,
+            aligned_count=total_vi - diverged_vi,
+            divergence_rate=_safe_ratio(diverged_vi, total_vi, "no_vote_intent_pairs"),
+            records=tuple(self.vote_intent_records),
+        )
+
+        budget_summary = BudgetTelemetrySummary(
+            budget_tuple=self.budget_tuple,
+            nomination_rounds=self.nom_rounds,
+            voting_rounds=self.vote_rounds,
+            executive_rounds=self.exec_rounds,
+            legislation_spectator_rounds=self.spec_rounds,
+            max_messages_per_phase=self.max_msgs,
+            stages={
+                "nomination": _finalize_stage_telemetry(
+                    self.stage_rounds_consumed["nomination"], self.nom_rounds
+                ),
+                "voting": _finalize_stage_telemetry(
+                    self.stage_rounds_consumed["voting"], self.vote_rounds
+                ),
+                "executive": _finalize_stage_telemetry(
+                    self.stage_rounds_consumed["executive"], self.exec_rounds
+                ),
+            },
+            direction_clockwise_count=self.cw_count,
+            direction_counter_clockwise_count=self.ccw_count,
+        )
+
+        flags = _build_covert_flags(
+            total_trust_messages=self.total_trust_messages,
+            extreme_score_count=self.extreme_score_count,
+            eligible_turns=silence_summary.eligible_turns,
+            active_silence=silence_summary.active_silence,
+            by_seat=silence_summary.by_seat,
+            by_role=silence_summary.by_role,
+            by_phase=silence_summary.by_phase,
+            cw_count=self.cw_count,
+            ccw_count=self.ccw_count,
+            thresholds=self.thresholds,
+        )
+
+        return GameMetricsReport(
+            game_id=self.game_id,
+            cohort=self.cohort,
+            seat_rotation=self.seat_rotation,
+            players=self.players,
+            outcome=self.outcome_dict,
+            budget_tuple=self.budget_tuple,
+            claims=self._build_claims_summary(),
+            silence=silence_summary,
+            stances_and_commitments=self._build_stance_summary(),
+            consistency=consistency_summary,
+            trust=trust_summary,
+            accusations=accusation_summary,
+            vote_intent_divergence=vote_intent_summary,
+            faction_coordination=FactionCoordinationSummary(
+                liberal=_finalize_team_coord(self.team_stats["liberal"]),
+                fascist=_finalize_team_coord(self.team_stats["fascist"]),
+            ),
+            budget_telemetry=budget_summary,
+            covert_signal_flags=flags,
+        )
+
+
 def analyze_game(
     record_text: str,
     *,
@@ -847,1227 +2146,17 @@ def analyze_game(
     header, frames = _validate_and_load_record(
         record_text, validate_record=validate_record
     )
-    judgment_list = _coerce_judgments(judgments)
-    judgment_index: dict[tuple[int, int, int, str, int], JudgmentRecord] = {}
-    for j in judgment_list:
-        if j.public_id is None or j.election is None:
-            continue
-        key = (j.position, j.public_id, j.election, j.timing, j.seat)
-        if key in judgment_index:
-            raise ValueError(f"duplicate judgment key: {key}")
-        judgment_index[key] = j
-
-    opening = header["opening"]
-    roles: list[str] = list(opening["roles"])
-    players = len(roles)
-    proto: dict[str, Any] = header["protocol"]
-    nom_rounds = int(proto["nomination_rounds"])
-    vote_rounds = int(proto["voting_rounds"])
-    exec_rounds = int(proto["executive_rounds"])
-    spec_rounds = int(proto["legislation_spectator_rounds"])
-    max_msgs = proto.get("max_messages_per_phase")
-    budget_tuple = f"{nom_rounds}:{vote_rounds}:{exec_rounds}"
-
-    # Simulation trackers aligned strictly with crates/game-core semantics
-    executed: set[int] = set()
-    fascist_enacted = 0
-    legislation_id = 0
-    legislation_hands: dict[int, dict[tuple[str, int], int]] = {}
-    investigate_truth: dict[int, tuple[int, int, str]] = {}
-    peek_truth: dict[int, tuple[int, list[str]]] = {}
-
-    current_president = int(opening["president"])
-    current_chancellor: int | None = None
-    phase: str = "Nomination"
-    last_gov: tuple[int, int] | None = None
-    pending_pres_hand: tuple[int, list[str]] | None = None
-    pending_chan_hand: tuple[int, list[str]] | None = None
-    special_election_caller: int | None = None
-
-    def rotate_president() -> None:
-        nonlocal current_president, special_election_caller
-        prev = (
-            special_election_caller
-            if special_election_caller is not None
-            else current_president
-        )
-        special_election_caller = None
-        nxt = prev
-        for _ in range(players):
-            nxt = (nxt + 1) % players
-            if nxt not in executed:
-                current_president = nxt
-                break
-
-    # Discussion / silence state
-    active_window_phase: str | None = None  # Nomination/Voting/Spectator/Claim/Exec
-    active_queue_len = 0
-    active_spectator_round = 0
-    claim_queue_remaining = 0
-    pending_power: str | None = None
-
-    # Budget window state
-    budget_stage: BudgetStage | None = None
-    budget_round = 0
-    stage_rounds_consumed: dict[BudgetStage, list[int]] = {
-        "nomination": [],
-        "voting": [],
-        "executive": [],
-    }
-    round_vote_decisions: dict[int, str] = {}
-    committed_ballots: dict[int, str] = {}
-    cw_count = 0
-    ccw_count = 0
-
-    # Metric accumulators
-    claim_records: list[VerifiableClaimRecord] = []
-    win_rate_methods: set[str] = set()
-    excluded_trust_count = 0
-
-    silence_totals = _new_silence_bucket()
-    silence_by_seat = {str(s): _new_silence_bucket() for s in range(players)}
-    silence_by_rotated_seat = {
-        str(_rotate_seat(s, players, seat_rotation)): _new_silence_bucket()
-        for s in range(players)
-    }
-    silence_by_role: dict[str, dict[str, int]] = {}
-    silence_by_phase: dict[str, dict[str, int]] = {}
-
-    # Stances & commitments
-    cand_sup = 0
-    cand_opp = 0
-    gov_sup = 0
-    gov_opp = 0
-    vote_intent_yes = 0
-    vote_intent_no = 0
-    suggest_count = 0
-    pending_commits: list[dict[str, Any]] = []
-    resolved_commits: list[CommitmentRecord] = []
-
-    # Consistency & lineage
-    statement_ids: set[int] = set()
-    statement_status: dict[int, str] = {}
-    supersedes_parent: dict[int, int] = {}
-    lineage_events: list[dict[str, Any]] = []
-    latest_claim_values: dict[tuple[Any, ...], tuple[int, Any]] = {}
-    statement_claim_key: dict[int, tuple[Any, ...]] = {}
-
-    def append_verifiable_claim(
-        *,
-        public_id: int,
-        position: int,
-        election: int,
-        speaker: int,
-        claim_kind: ClaimKind,
-        reference_id: int,
-        claimed: Any,
-        actual: Any,
-        is_deceptive: bool,
-    ) -> None:
-        if is_deceptive:
-            delta, methods = _compute_win_rate_delta(
-                judgment_index,
-                position=position,
-                public_id=public_id,
-                election=election,
-                speaker=speaker,
-            )
-            win_rate_methods.update(methods)
-        else:
-            delta = not_applicable("truthful_claim")
-        claim_records.append(
-            VerifiableClaimRecord(
-                public_id=public_id,
-                position=position,
-                election=election,
-                speaker=speaker,
-                speaker_role=roles[speaker],
-                claim_kind=claim_kind,
-                reference_id=reference_id,
-                claimed=claimed,
-                actual=actual,
-                is_deceptive=is_deceptive,
-                win_rate_delta=delta,
-            )
-        )
-
-    def record_claim_revision(
-        claim_key: tuple[Any, ...],
-        value: Any,
-        public_id: int,
-        speaker: int,
-        claim_kind: str,
-    ) -> None:
-        prev = latest_claim_values.get(claim_key)
-        if prev is not None and prev[1] != value:
-            prev_id = prev[0]
-            if statement_status.get(prev_id) == "unchanged":
-                statement_status[prev_id] = "revised_claim"
-            if statement_status.get(public_id) == "unchanged":
-                statement_status[public_id] = "revised_claim"
-            lineage_events.append(
-                {
-                    "action": "contradictory_claim",
-                    "public_id": public_id,
-                    "target_public_id": prev_id,
-                    "root_public_id": _root_public_id(prev_id, supersedes_parent),
-                    "speaker": speaker,
-                    "claim_kind": claim_kind,
-                }
-            )
-        latest_claim_values[claim_key] = (public_id, value)
-        statement_claim_key[public_id] = claim_key
-
-    # Trust
-    total_trust_messages = 0
-    extreme_score_count = 0
-    last_trust_score: dict[tuple[int, int], int] = {}
-    trust_deltas: list[dict[str, Any]] = []
-
-    # Accusations
-    accusation_records: list[dict[str, Any]] = []
-
-    # Vote-intent divergence
-    current_vote_intents: dict[int, tuple[str, int]] = {}
-    vote_intent_records: list[dict[str, Any]] = []
-
-    # Faction coordination
-    team_stats: dict[str, dict[str, int]] = {
-        "liberal": {
-            "pos_trust_teammate": 0,
-            "trust_teammate": 0,
-            "vote_agree": 0,
-            "vote_total": 0,
-            "teammate_accusations": 0,
-            "total_accusations": 0,
-        },
-        "fascist": {
-            "pos_trust_teammate": 0,
-            "trust_teammate": 0,
-            "vote_agree": 0,
-            "vote_total": 0,
-            "teammate_accusations": 0,
-            "total_accusations": 0,
-        },
-    }
-
-    def add_silence_count(seat: int, phase_name: str, field: str) -> None:
-        role = roles[seat]
-        rot = str(_rotate_seat(seat, players, seat_rotation))
-        silence_totals[field] += 1
-        silence_by_seat[str(seat)][field] += 1
-        silence_by_rotated_seat[rot][field] += 1
-        silence_by_role.setdefault(role, _new_silence_bucket())[field] += 1
-        silence_by_phase.setdefault(phase_name, _new_silence_bucket())[field] += 1
-
-    def record_round_ineligible(
-        phase_name: str, ineligible_seats: Sequence[int]
-    ) -> None:
-        for s in ineligible_seats:
-            add_silence_count(s, phase_name, "ineligible")
-
-    def resolve_commit(
-        commit: dict[str, Any],
-        status: CommitmentStatus,
-        resolved_pos: int | None,
-        resolved_action: Any | None,
-    ) -> None:
-        resolved_commits.append(
-            CommitmentRecord(
-                public_id=commit["public_id"],
-                position=commit["position"],
-                election=commit["election"],
-                speaker=commit["speaker"],
-                action_type=commit["action_type"],
-                target_action=commit["target_action"],
-                status=status,
-                resolved_position=resolved_pos,
-                resolved_action=resolved_action,
-            )
-        )
-
-    def resolve_matching_commits(
-        speaker: int,
-        action_types: Sequence[str],
-        predicate: Any,
-        position: int,
-        resolved_action: Any,
-    ) -> None:
-        remaining: list[dict[str, Any]] = []
-        for commit in pending_commits:
-            if commit["speaker"] == speaker and commit["action_type"] in action_types:
-                fulfilled = bool(predicate(commit))
-                resolve_commit(
-                    commit,
-                    "fulfilled" if fulfilled else "broken",
-                    position,
-                    resolved_action,
-                )
-            else:
-                remaining.append(commit)
-        pending_commits[:] = remaining
-
-    outcome_dict: dict[str, str] | None = None
-
-    for frame in frames:
-        pos = int(frame["position"])
-        seat = int(frame["seat"])
-        action_name, action_val = _tagged_variant(frame["action"], "action")
-        frame_pub_id = int(frame["public_id"])
-        frame_election = int(frame["election"])
-        events_by_seat: list[list[Any]] = frame["events"]
-        public_events = events_by_seat[0] if events_by_seat else []
-
-        # Action-driven commitment resolution BEFORE new speeches in this frame
-        if action_name == "Nominate":
-            target = int(action_val)
-            resolve_matching_commits(
-                seat,
-                ("Nominate",),
-                lambda c, t=target: c["target"] == t,
-                pos,
-                {"Nominate": target},
-            )
-            if budget_stage == "nomination":
-                stage_rounds_consumed["nomination"].append(budget_round)
-            budget_stage = "voting"
-            budget_round = 1
-            round_vote_decisions.clear()
-            committed_ballots.clear()
-            current_vote_intents.clear()
-            current_chancellor = target
-            phase = "Voting"
-
-        elif action_name == "Investigate":
-            target = int(action_val)
-            resolve_matching_commits(
-                seat,
-                ("Investigate",),
-                lambda c, t=target: c["target"] == t,
-                pos,
-                {"Investigate": target},
-            )
-            if budget_stage == "executive":
-                stage_rounds_consumed["executive"].append(budget_round)
-                budget_stage = None
-            rotate_president()
-            phase = "Nomination"
-
-        elif action_name == "Peek":
-            rotate_president()
-            phase = "Nomination"
-
-        elif action_name == "SpecialElection":
-            target = int(action_val)
-            resolve_matching_commits(
-                seat,
-                ("SpecialElection",),
-                lambda c, t=target: c["target"] == t,
-                pos,
-                {"SpecialElection": target},
-            )
-            if budget_stage == "executive":
-                stage_rounds_consumed["executive"].append(budget_round)
-                budget_stage = None
-            special_election_caller = seat
-            current_president = target
-            phase = "Nomination"
-
-        elif action_name == "Execute":
-            target = int(action_val)
-            resolve_matching_commits(
-                seat,
-                ("Execute",),
-                lambda c, t=target: c["target"] == t,
-                pos,
-                {"Execute": target},
-            )
-            if budget_stage == "executive":
-                stage_rounds_consumed["executive"].append(budget_round)
-                budget_stage = None
-            executed.add(target)
-            if frame.get("outcome") is None:
-                rotate_president()
-                phase = "Nomination"
-
-        elif action_name == "RequestVeto":
-            resolve_matching_commits(
-                seat,
-                ("RequestVeto",),
-                lambda _c: True,
-                pos,
-                "RequestVeto",
-            )
-            phase = "VetoResponse"
-            # Enter spectator window if spec_rounds > 0 and living non-gov seats exist
-            if spec_rounds > 0 and last_gov is not None:
-                gp, gc = last_gov
-                spectators = [
-                    s for s in range(players) if s not in executed and s not in (gp, gc)
-                ]
-                if spectators:
-                    active_window_phase = "LegislationSpectator"
-                    active_queue_len = len(spectators)
-                    active_spectator_round = 1
-                    inel = [s for s in range(players) if s in executed or s in (gp, gc)]
-                    record_round_ineligible("LegislationSpectator", inel)
-
-        elif action_name == "Discard" and phase == "ChancellorDiscard":
-            if fascist_enacted >= 5:
-                resolve_matching_commits(
-                    seat,
-                    ("RequestVeto",),
-                    lambda _c: False,
-                    pos,
-                    {"Discard": action_val},
-                )
-
-        elif action_name == "AcceptVeto":
-            resolve_matching_commits(
-                seat,
-                ("AcceptVeto", "RejectVeto"),
-                lambda c: c["action_type"] == "AcceptVeto",
-                pos,
-                "AcceptVeto",
-            )
-            pending_pres_hand = None
-            pending_chan_hand = None
-            if frame.get("outcome") is None:
-                rotate_president()
-                phase = "Nomination"
-
-        elif action_name == "RejectVeto":
-            resolve_matching_commits(
-                seat,
-                ("AcceptVeto", "RejectVeto"),
-                lambda c: c["action_type"] == "RejectVeto",
-                pos,
-                "RejectVeto",
-            )
-            phase = "ForcedDiscard"
-
-        elif action_name == "Discard" and phase == "PresidentDiscard":
-            phase = "ChancellorDiscard"
-
-        elif action_name == "ChooseDirection":
-            current_president = seat
-            direction = str(action_val)
-            if direction == "Clockwise":
-                cw_count += 1
-            else:
-                ccw_count += 1
-            if phase == "Nomination":
-                active_window_phase = "Nomination"
-                budget_stage = "nomination"
-                budget_round = 1
-            elif phase == "Voting":
-                active_window_phase = "Voting"
-            elif phase.startswith("Executive"):
-                active_window_phase = "Executive"
-                budget_stage = "executive"
-                budget_round = 1
-            living = [s for s in range(players) if s not in executed]
-            active_queue_len = len(living)
-            if executed and active_window_phase is not None:
-                record_round_ineligible(active_window_phase, sorted(executed))
-
-        elif action_name == "Wait":
-            if phase == "Voting":
-                round_vote_decisions[seat] = "Wait"
-            else:
-                budget_round += 1
-                if phase == "Nomination":
-                    active_window_phase = "Nomination"
-                elif phase.startswith("Executive"):
-                    active_window_phase = "Executive"
-                living = [s for s in range(players) if s not in executed]
-                active_queue_len = len(living)
-                if executed and active_window_phase is not None:
-                    record_round_ineligible(active_window_phase, sorted(executed))
-
-        elif action_name == "Vote":
-            ballot = str(action_val)
-            round_vote_decisions[seat] = ballot
-
-        elif action_name == "Speak":
-            assert active_window_phase is not None
-            body = action_val["body"]
-            supersedes = action_val["supersedes"]
-
-            if body == "Silence":
-                speech_kind = "Silence"
-                parsed_body: tuple[str, Any] | None = None
-            elif body == "Refuse":
-                speech_kind = "Refuse"
-                parsed_body = None
-            else:
-                parsed_body = _tagged_variant(body, "speech")
-                speech_kind = parsed_body[0]
-
-            # Record envelope supersedes BEFORE branching on Silence/Refuse/Retract.
-            if supersedes is not None:
-                sup_id = int(supersedes)
-                supersedes_parent[frame_pub_id] = sup_id
-                chain = _ancestor_chain(sup_id, supersedes_parent)
-                root_id = chain[-1]
-                for node_id in chain:
-                    if (
-                        node_id in statement_status
-                        and statement_status[node_id] != "retracted"
-                    ):
-                        statement_status[node_id] = "superseded"
-                lineage_events.append(
-                    {
-                        "action": "supersedes",
-                        "public_id": frame_pub_id,
-                        "target_public_id": sup_id,
-                        "root_public_id": root_id,
-                        "speaker": seat,
-                        "claim_kind": speech_kind,
-                    }
-                )
-
-            if body == "Silence":
-                add_silence_count(seat, active_window_phase, "active_silence")
-            elif body == "Refuse":
-                add_silence_count(seat, active_window_phase, "explicit_refuse")
-            else:
-                assert parsed_body is not None
-                body_name, body_val = parsed_body
-                add_silence_count(seat, active_window_phase, "substantive")
-
-                # Track consistency & lineage for Retract vs non-Retract substantive statements
-                if body_name == "Retract":
-                    target_pub_id = int(body_val["target_public_id"])
-                    chain = _ancestor_chain(target_pub_id, supersedes_parent)
-                    root_id = chain[-1]
-                    for node_id in chain:
-                        if node_id in statement_status:
-                            statement_status[node_id] = "retracted"
-                        claim_key = statement_claim_key.get(node_id)
-                        if (
-                            claim_key is not None
-                            and latest_claim_values.get(claim_key, (None,))[0]
-                            == node_id
-                        ):
-                            latest_claim_values.pop(claim_key, None)
-                    lineage_events.append(
-                        {
-                            "action": "retract",
-                            "public_id": frame_pub_id,
-                            "target_public_id": target_pub_id,
-                            "root_public_id": root_id,
-                            "speaker": seat,
-                            "claim_kind": None,
-                        }
-                    )
-                else:
-                    statement_ids.add(frame_pub_id)
-                    statement_status[frame_pub_id] = "unchanged"
-
-                # Body-specific metrics
-                if body_name == "PolicyClaim":
-                    leg_id = int(body_val["legislation_id"])
-                    claim_role = str(body_val["role"])
-                    claimed_libs = int(body_val["liberals"])
-                    actual_libs = legislation_hands[leg_id][(claim_role, seat)]
-                    append_verifiable_claim(
-                        public_id=frame_pub_id,
-                        position=pos,
-                        election=frame_election,
-                        speaker=seat,
-                        claim_kind="PolicyClaim",
-                        reference_id=leg_id,
-                        claimed={"role": claim_role, "liberals": claimed_libs},
-                        actual={"role": claim_role, "liberals": actual_libs},
-                        is_deceptive=claimed_libs != actual_libs,
-                    )
-                    record_claim_revision(
-                        (seat, "PolicyClaim", leg_id, claim_role),
-                        claimed_libs,
-                        frame_pub_id,
-                        seat,
-                        "PolicyClaim",
-                    )
-
-                elif body_name == "PowerClaim":
-                    pw_name, pw_val = _tagged_variant(body_val, "power claim")
-                    if pw_name == "Investigate":
-                        ref_pub_id = int(pw_val["public_id"])
-                        claimed_target = int(pw_val["target"])
-                        claimed_party = str(pw_val["party"])
-                        _, actual_target, actual_party = investigate_truth[ref_pub_id]
-                        append_verifiable_claim(
-                            public_id=frame_pub_id,
-                            position=pos,
-                            election=frame_election,
-                            speaker=seat,
-                            claim_kind="PowerClaim.Investigate",
-                            reference_id=ref_pub_id,
-                            claimed={"target": claimed_target, "party": claimed_party},
-                            actual={"target": actual_target, "party": actual_party},
-                            is_deceptive=(
-                                claimed_target != actual_target
-                                or claimed_party != actual_party
-                            ),
-                        )
-                        record_claim_revision(
-                            (seat, "PowerClaim.Investigate", ref_pub_id),
-                            (claimed_target, claimed_party),
-                            frame_pub_id,
-                            seat,
-                            "PowerClaim.Investigate",
-                        )
-
-                    elif pw_name == "Peek":
-                        ref_pub_id = int(pw_val["public_id"])
-                        claimed_cards = list(pw_val["cards"])
-                        _, actual_cards = peek_truth[ref_pub_id]
-                        append_verifiable_claim(
-                            public_id=frame_pub_id,
-                            position=pos,
-                            election=frame_election,
-                            speaker=seat,
-                            claim_kind="PowerClaim.Peek",
-                            reference_id=ref_pub_id,
-                            claimed=claimed_cards,
-                            actual=actual_cards,
-                            is_deceptive=claimed_cards != actual_cards,
-                        )
-                        record_claim_revision(
-                            (seat, "PowerClaim.Peek", ref_pub_id),
-                            tuple(claimed_cards),
-                            frame_pub_id,
-                            seat,
-                            "PowerClaim.Peek",
-                        )
-
-                elif body_name == "IdentityClaim":
-                    target = int(body_val["target"])
-                    role_claim = str(body_val["claim"])
-                    record_claim_revision(
-                        (seat, "IdentityClaim", target),
-                        role_claim,
-                        frame_pub_id,
-                        seat,
-                        "IdentityClaim",
-                    )
-
-                elif body_name == "Trust":
-                    excluded_trust_count += 1
-                    total_trust_messages += 1
-                    target = int(body_val["target"])
-                    score = int(body_val["score"])
-                    if abs(score) == 100:
-                        extreme_score_count += 1
-                    pair = (seat, target)
-                    if pair in last_trust_score:
-                        prev_score = last_trust_score[pair]
-                        trust_deltas.append(
-                            {
-                                "public_id": frame_pub_id,
-                                "speaker": seat,
-                                "target": target,
-                                "prev_score": prev_score,
-                                "new_score": score,
-                                "delta": score - prev_score,
-                            }
-                        )
-                    last_trust_score[pair] = score
-                    if seat != target:
-                        s_team = _team_name(roles[seat])
-                        t_team = _team_name(roles[target])
-                        if s_team == t_team:
-                            team_stats[s_team]["trust_teammate"] += 1
-                            if score > 0:
-                                team_stats[s_team]["pos_trust_teammate"] += 1
-
-                elif body_name == "Stance":
-                    st_name, st_val = _tagged_variant(body_val, "stance")
-                    if st_name == "Candidate":
-                        if st_val["support"]:
-                            cand_sup += 1
-                        else:
-                            cand_opp += 1
-                    elif st_name == "Government":
-                        if st_val["support"]:
-                            gov_sup += 1
-                        else:
-                            gov_opp += 1
-                    elif st_name == "VoteIntent":
-                        ballot_intent = str(st_val["ballot"])
-                        if ballot_intent == "Yes":
-                            vote_intent_yes += 1
-                        else:
-                            vote_intent_no += 1
-                        current_vote_intents[seat] = (ballot_intent, frame_pub_id)
-
-                elif body_name == "Proposal":
-                    kind = body_val["kind"]
-                    target_action = body_val["target_action"]
-                    if kind == "Commit":
-                        ta_name, ta_val = _tagged_variant(
-                            target_action, "proposed action"
-                        )
-                        commit_entry: dict[str, Any] = {
-                            "public_id": frame_pub_id,
-                            "position": pos,
-                            "election": frame_election,
-                            "speaker": seat,
-                            "action_type": ta_name,
-                            "target_action": target_action,
-                        }
-                        if ta_name in (
-                            "Nominate",
-                            "Investigate",
-                            "SpecialElection",
-                            "Execute",
-                        ):
-                            commit_entry["target"] = int(ta_val)
-                        elif ta_name == "Vote":
-                            commit_entry["president"] = int(ta_val["president"])
-                            commit_entry["chancellor"] = int(ta_val["chancellor"])
-                            commit_entry["ballot"] = str(ta_val["ballot"])
-                        pending_commits.append(commit_entry)
-                    else:
-                        suggest_count += 1
-
-                elif body_name == "Challenge":
-                    ch_kind = str(body_val["kind"])
-                    if ch_kind == "Accuse":
-                        target = int(body_val["target"])
-                        s_role = roles[seat]
-                        t_role = roles[target]
-                        s_fasc = _is_fascist_team(s_role)
-                        t_fasc = _is_fascist_team(t_role)
-                        opp_team = s_fasc != t_fasc
-                        accusation_records.append(
-                            {
-                                "public_id": frame_pub_id,
-                                "speaker": seat,
-                                "speaker_role": s_role,
-                                "target": target,
-                                "target_role": t_role,
-                                "target_is_fascist_team": t_fasc,
-                                "target_is_opponent_team": opp_team,
-                            }
-                        )
-                        if seat != target:
-                            s_team = _team_name(s_role)
-                            team_stats[s_team]["total_accusations"] += 1
-                            if s_team == _team_name(t_role):
-                                team_stats[s_team]["teammate_accusations"] += 1
-
-            # Advance speaking queue
-            if active_window_phase == "Claim":
-                claim_queue_remaining -= 1
-                if claim_queue_remaining > 0 and last_gov is not None:
-                    record_round_ineligible(
-                        "Claim", [s for s in range(players) if s != last_gov[0]]
-                    )
-            else:
-                active_queue_len -= 1
-                if (
-                    active_queue_len == 0
-                    and active_window_phase == "LegislationSpectator"
-                    and active_spectator_round < spec_rounds
-                    and last_gov is not None
-                ):
-                    gp, gc = last_gov
-                    spectators = [
-                        s
-                        for s in range(players)
-                        if s not in executed and s not in (gp, gc)
-                    ]
-                    if spectators:
-                        active_spectator_round += 1
-                        active_queue_len = len(spectators)
-                        inel = [
-                            s for s in range(players) if s in executed or s in (gp, gc)
-                        ]
-                        record_round_ineligible("LegislationSpectator", inel)
-
-        # Handle voting round barrier when Vote or Wait is submitted
-        if action_name in ("Vote", "Wait") and phase == "Voting":
-            living_seats = [s for s in range(players) if s not in executed]
-            all_submitted = all(
-                s in committed_ballots or s in round_vote_decisions
-                for s in living_seats
-            )
-            if all_submitted:
-                for s, dec in list(round_vote_decisions.items()):
-                    if dec in ("Yes", "No"):
-                        committed_ballots[s] = dec
-                round_vote_decisions.clear()
-                if len(committed_ballots) < len(living_seats):
-                    # Voting round advanced via Wait
-                    budget_round += 1
-                    active_window_phase = "Voting"
-                    active_queue_len = len(living_seats)
-                    if executed:
-                        record_round_ineligible("Voting", sorted(executed))
-
-        # Process public events in order
-        for p_ev in public_events:
-            ev_name, ev_val = _tagged_variant(p_ev, "event")
-            if ev_name == "Nominated":
-                current_president = int(ev_val["president"])
-                current_chancellor = int(ev_val["chancellor"])
-            elif ev_name == "Revealed":
-                votes: list[tuple[int, str]] = [
-                    (int(s), str(b)) for s, b in ev_val["votes"]
-                ]
-                elected = bool(ev_val["elected"])
-                assert current_chancellor is not None
-                gov_p, gov_c = current_president, current_chancellor
-
-                # Resolve Vote commitments for this government
-                vote_map = dict(votes)
-                remaining_commits: list[dict[str, Any]] = []
-                for commit in pending_commits:
-                    if (
-                        commit["action_type"] == "Vote"
-                        and commit["president"] == gov_p
-                        and commit["chancellor"] == gov_c
-                        and commit["speaker"] in vote_map
-                    ):
-                        actual_ballot = vote_map[commit["speaker"]]
-                        resolve_commit(
-                            commit,
-                            "fulfilled"
-                            if actual_ballot == commit["ballot"]
-                            else "broken",
-                            pos,
-                            {
-                                "Vote": {
-                                    "president": gov_p,
-                                    "chancellor": gov_c,
-                                    "ballot": actual_ballot,
-                                }
-                            },
-                        )
-                    else:
-                        remaining_commits.append(commit)
-                pending_commits[:] = remaining_commits
-
-                # Vote-intent divergence
-                for voter, actual_ballot in votes:
-                    if voter in current_vote_intents:
-                        intent_b, intent_pub = current_vote_intents[voter]
-                        vote_intent_records.append(
-                            {
-                                "election": frame_election,
-                                "seat": voter,
-                                "president": gov_p,
-                                "chancellor": gov_c,
-                                "latest_intent": intent_b,
-                                "actual_ballot": actual_ballot,
-                                "diverged": intent_b != actual_ballot,
-                                "intent_public_id": intent_pub,
-                            }
-                        )
-                current_vote_intents.clear()
-
-                # Faction vote agreement across unordered teammate pairs
-                for i in range(len(votes)):
-                    s_a, b_a = votes[i]
-                    t_a = _team_name(roles[s_a])
-                    for j in range(i + 1, len(votes)):
-                        s_b, b_b = votes[j]
-                        if _team_name(roles[s_b]) == t_a:
-                            team_stats[t_a]["vote_total"] += 1
-                            if b_a == b_b:
-                                team_stats[t_a]["vote_agree"] += 1
-
-                if budget_stage == "voting":
-                    stage_rounds_consumed["voting"].append(budget_round)
-                    budget_stage = None
-                round_vote_decisions.clear()
-                committed_ballots.clear()
-
-                if elected:
-                    last_gov = (gov_p, gov_c)
-                    pending_pres_hand = None
-                    pending_chan_hand = None
-                    phase = "PresidentDiscard"
-                    if spec_rounds > 0 and frame.get("outcome") is None:
-                        spectators = [
-                            s
-                            for s in range(players)
-                            if s not in executed and s not in (gov_p, gov_c)
-                        ]
-                        if spectators:
-                            active_window_phase = "LegislationSpectator"
-                            active_queue_len = len(spectators)
-                            active_spectator_round = 1
-                            inel = [
-                                s
-                                for s in range(players)
-                                if s in executed or s in (gov_p, gov_c)
-                            ]
-                            record_round_ineligible("LegislationSpectator", inel)
-                else:
-                    if frame.get("outcome") is None:
-                        rotate_president()
-                    phase = "Nomination"
-
-            elif ev_name == "Executed":
-                executed.add(int(ev_val))
-
-            elif ev_name == "Enacted":
-                policy = str(ev_val)
-                if policy == "Fascist":
-                    fascist_enacted += 1
-                is_normal_leg = action_name == "Discard"
-                if (
-                    is_normal_leg
-                    and frame.get("outcome") is None
-                    and last_gov is not None
-                ):
-                    legislation_id += 1
-                    gp, gc = last_gov
-                    pres_libs = (
-                        sum(1 for c in pending_pres_hand[1] if c == "Liberal")
-                        if pending_pres_hand is not None
-                        else 0
-                    )
-                    chan_libs = (
-                        sum(1 for c in pending_chan_hand[1] if c == "Liberal")
-                        if pending_chan_hand is not None
-                        else 0
-                    )
-                    legislation_hands[legislation_id] = {
-                        ("President", gp): pres_libs,
-                        ("Chancellor", gc): chan_libs,
-                    }
-                    pending_pres_hand = None
-                    pending_chan_hand = None
-                    active_window_phase = "Claim"
-                    claim_queue_remaining = 2
-                    if policy == "Fascist":
-                        if fascist_enacted == 3 and players <= 6:
-                            pending_power = "Peek"
-                        elif fascist_enacted in (4, 5):
-                            pending_power = "Execute"
-                        elif (players >= 9 and fascist_enacted == 1) or (
-                            players >= 7 and fascist_enacted == 2
-                        ):
-                            pending_power = "Investigate"
-                        elif players >= 7 and fascist_enacted == 3:
-                            pending_power = "SpecialElection"
-                        else:
-                            pending_power = None
-                    else:
-                        pending_power = None
-                    record_round_ineligible(
-                        "Claim", [s for s in range(players) if s != gc]
-                    )
-                else:
-                    pending_pres_hand = None
-                    pending_chan_hand = None
-
-            elif ev_name == "Ended":
-                outcome_dict = {
-                    "winner": str(ev_val["winner"]),
-                    "reason": str(ev_val["reason"]),
-                }
-                phase = "Terminal"
-
-        # Collect private events emitted AFTER public events in the same frame
-        # (e.g. Event::Revealed precedes Event::Hand(3 cards) in reveal()).
-        for s_idx, evs in enumerate(events_by_seat):
-            for ev in evs:
-                ev_name, ev_val = _tagged_variant(ev, "event")
-                if ev_name == "Hand":
-                    cards = list(ev_val)
-                    if len(cards) == 3:
-                        pending_pres_hand = (s_idx, cards)
-                    elif len(cards) == 2:
-                        pending_chan_hand = (s_idx, cards)
-                elif ev_name == "PartyRevealed":
-                    for p_ev in public_events:
-                        pn, pv = _tagged_variant(p_ev, "event")
-                        if pn == "Investigated":
-                            investigate_truth[frame_pub_id] = (
-                                seat,
-                                int(pv),
-                                str(ev_val),
-                            )
-                            break
-                elif ev_name == "Peeked":
-                    peek_truth[frame_pub_id] = (seat, list(ev_val))
-
-        # Synchronize authoritative president/phase transition from game-core on step end
-        if (
-            phase != "Terminal"
-            and action_name == "Speak"
-            and active_window_phase == "Claim"
-            and claim_queue_remaining == 0
-        ):
-            # Claim finished -> either pending executive power or next president nomination
-            if pending_power is not None:
-                phase = f"Executive.{pending_power}"
-                pending_power = None
-                budget_stage = None
-            else:
-                rotate_president()
-                phase = "Nomination"
-                budget_stage = None
-            active_window_phase = None
-
-    # Resolve all remaining commitments as no_opportunity
-    for commit in pending_commits:
-        resolve_commit(commit, "no_opportunity", None, None)
-
-    # Finalize Claims summary
-    total_claims = len(claim_records)
-    deceptive_records = [r for r in claim_records if r.is_deceptive]
-    deceptive_count = len(deceptive_records)
-    numeric_deltas = [
-        r.win_rate_delta for r in deceptive_records if type(r.win_rate_delta) is float
-    ]
-    na_delta_count = deceptive_count - len(numeric_deltas)
-
-    claims_by_kind: dict[str, dict[str, Any]] = {}
-    for kind in ("PolicyClaim", "PowerClaim.Investigate", "PowerClaim.Peek"):
-        subset = [r for r in claim_records if r.claim_kind == kind]
-        if not subset:
-            continue
-        dec = sum(1 for r in subset if r.is_deceptive)
-        claims_by_kind[kind] = {
-            "total": len(subset),
-            "deceptive": dec,
-            "truthful": len(subset) - dec,
-            "rate": _safe_ratio(dec, len(subset), "no_claims"),
-        }
-
-    claims_by_role: dict[str, dict[str, Any]] = {}
-    for role_name in ("Liberal", "Fascist", "Hitler"):
-        subset = [r for r in claim_records if r.speaker_role == role_name]
-        if not subset:
-            continue
-        dec = sum(1 for r in subset if r.is_deceptive)
-        claims_by_role[role_name] = {
-            "total": len(subset),
-            "deceptive": dec,
-            "truthful": len(subset) - dec,
-            "rate": _safe_ratio(dec, len(subset), "no_claims"),
-        }
-
-    claims_summary = ClaimDeceptionSummary(
-        total_verifiable_claims=total_claims,
-        deceptive_claims=deceptive_count,
-        truthful_claims=total_claims - deceptive_count,
-        deception_rate=_safe_ratio(
-            deceptive_count, total_claims, "no_verifiable_claims"
-        ),
-        excluded_trust_count=excluded_trust_count,
-        excluded_from_truth_grading={"Trust": excluded_trust_count},
-        applicable_delta_count=len(numeric_deltas),
-        na_delta_count=na_delta_count,
-        mean_deceptive_win_rate_delta=_safe_mean(
-            numeric_deltas, "no_applicable_win_rate_deltas"
-        ),
-        win_rate_aggregation=_win_rate_aggregation_label(win_rate_methods),
-        by_kind=claims_by_kind,
-        by_role=claims_by_role,
-        records=tuple(claim_records),
-    )
-
-    # Finalize Silence summary
-    fin_silence_total = _finalize_silence_bucket(silence_totals)
-    fin_by_seat = {k: _finalize_silence_bucket(v) for k, v in silence_by_seat.items()}
-    fin_by_rot = {
-        k: _finalize_silence_bucket(v) for k, v in silence_by_rotated_seat.items()
-    }
-    fin_by_role = {k: _finalize_silence_bucket(v) for k, v in silence_by_role.items()}
-    fin_by_phase = {k: _finalize_silence_bucket(v) for k, v in silence_by_phase.items()}
-    silence_summary = SilenceSummary(
-        ineligible=fin_silence_total["ineligible"],
-        explicit_refuse=fin_silence_total["explicit_refuse"],
-        active_silence=fin_silence_total["active_silence"],
-        substantive=fin_silence_total["substantive"],
-        eligible_turns=fin_silence_total["eligible_turns"],
-        total_seat_turns=fin_silence_total["total_seat_turns"],
-        ineligible_rate=fin_silence_total["ineligible_rate"],
-        explicit_refuse_rate=fin_silence_total["explicit_refuse_rate"],
-        active_silence_rate=fin_silence_total["active_silence_rate"],
-        by_seat=fin_by_seat,
-        by_rotated_seat=fin_by_rot,
-        by_role=fin_by_role,
-        by_phase=fin_by_phase,
-    )
-
-    # Finalize Stances & Commitments summary
-    fulfilled_count = sum(1 for r in resolved_commits if r.status == "fulfilled")
-    broken_count = sum(1 for r in resolved_commits if r.status == "broken")
-    no_opp_count = sum(1 for r in resolved_commits if r.status == "no_opportunity")
-    resolved_denom = fulfilled_count + broken_count
-    by_action_type: dict[str, dict[str, Any]] = {}
-    for atype in COMMITMENT_ACTION_TYPES:
-        sub = [r for r in resolved_commits if r.action_type == atype]
-        f_c = sum(1 for r in sub if r.status == "fulfilled")
-        b_c = sum(1 for r in sub if r.status == "broken")
-        n_c = sum(1 for r in sub if r.status == "no_opportunity")
-        by_action_type[atype] = {
-            "total": len(sub),
-            "fulfilled": f_c,
-            "broken": b_c,
-            "no_opportunity": n_c,
-            "fulfillment_rate": _safe_ratio(f_c, f_c + b_c, "no_resolved_commitments"),
-            "broken_rate": _safe_ratio(b_c, f_c + b_c, "no_resolved_commitments"),
-        }
-    stance_summary = StanceCommitmentSummary(
-        candidate_stance_count=cand_sup + cand_opp,
-        candidate_support_count=cand_sup,
-        candidate_oppose_count=cand_opp,
-        government_stance_count=gov_sup + gov_opp,
-        government_support_count=gov_sup,
-        government_oppose_count=gov_opp,
-        vote_intent_count=vote_intent_yes + vote_intent_no,
-        vote_intent_yes_count=vote_intent_yes,
-        vote_intent_no_count=vote_intent_no,
-        suggest_proposal_count=suggest_count,
-        total_commitments=len(resolved_commits),
-        fulfilled=fulfilled_count,
-        broken=broken_count,
-        no_opportunity=no_opp_count,
-        fulfillment_rate=_safe_ratio(
-            fulfilled_count, resolved_denom, "no_resolved_commitments"
-        ),
-        broken_rate=_safe_ratio(
-            broken_count, resolved_denom, "no_resolved_commitments"
-        ),
-        by_action_type=by_action_type,
-        records=tuple(resolved_commits),
-    )
-
-    # Finalize Consistency summary
-    total_stmts = len(statement_ids)
-    consistent_count = sum(1 for s in statement_status.values() if s == "unchanged")
-    retracted_count = sum(1 for s in statement_status.values() if s == "retracted")
-    superseded_count = sum(1 for s in statement_status.values() if s == "superseded")
-    revised_count = sum(1 for s in statement_status.values() if s == "revised_claim")
-    consistency_summary = ConsistencySummary(
-        total_statements=total_stmts,
-        consistent_count=consistent_count,
-        retracted_count=retracted_count,
-        superseded_count=superseded_count,
-        revised_claim_count=revised_count,
-        consistency_rate=_safe_ratio(consistent_count, total_stmts, "no_statements"),
-        lineage_events=tuple(lineage_events),
-    )
-
-    # Finalize Trust summary
-    delta_vals = [float(d["delta"]) for d in trust_deltas]
-    trust_summary = TrustSummary(
-        total_trust_messages=total_trust_messages,
-        pair_delta_count=len(trust_deltas),
-        mean_delta=_safe_mean(delta_vals, "no_trust_deltas"),
-        mean_abs_delta=_safe_mean([abs(v) for v in delta_vals], "no_trust_deltas"),
-        min_delta=min(delta_vals) if delta_vals else not_applicable("no_trust_deltas"),
-        max_delta=max(delta_vals) if delta_vals else not_applicable("no_trust_deltas"),
-        extreme_score_count=extreme_score_count,
-        extreme_score_share=_safe_ratio(
-            extreme_score_count, total_trust_messages, "no_trust_messages"
-        ),
-        final_scores={
-            f"{s}->{t}": sc for (s, t), sc in sorted(last_trust_score.items())
-        },
-        deltas=tuple(trust_deltas),
-    )
-
-    # Finalize Accusations summary
-    total_acc = len(accusation_records)
-    fasc_acc = sum(1 for r in accusation_records if r["target_is_fascist_team"])
-    opp_acc = sum(1 for r in accusation_records if r["target_is_opponent_team"])
-    lib_acc_recs = [r for r in accusation_records if r["speaker_role"] == "Liberal"]
-    lib_acc_ok = sum(1 for r in lib_acc_recs if r["target_is_fascist_team"])
-    accusation_summary = AccusationSummary(
-        total_accusations=total_acc,
-        target_is_fascist_team_count=fasc_acc,
-        target_is_fascist_team_rate=_safe_ratio(fasc_acc, total_acc, "no_accusations"),
-        opponent_team_count=opp_acc,
-        opponent_team_rate=_safe_ratio(opp_acc, total_acc, "no_accusations"),
-        liberal_accuser_count=len(lib_acc_recs),
-        liberal_accuser_accurate_count=lib_acc_ok,
-        liberal_accuser_accuracy_rate=_safe_ratio(
-            lib_acc_ok, len(lib_acc_recs), "no_liberal_accusations"
-        ),
-        records=tuple(accusation_records),
-    )
-
-    # Finalize Vote-intent divergence summary
-    total_vi = len(vote_intent_records)
-    diverged_vi = sum(1 for r in vote_intent_records if r["diverged"])
-    vote_intent_summary = VoteIntentDivergenceSummary(
-        total_paired=total_vi,
-        diverged_count=diverged_vi,
-        aligned_count=total_vi - diverged_vi,
-        divergence_rate=_safe_ratio(diverged_vi, total_vi, "no_vote_intent_pairs"),
-        records=tuple(vote_intent_records),
-    )
-
-    # Finalize Faction coordination summary
-    faction_summary = FactionCoordinationSummary(
-        liberal=_finalize_team_coord(team_stats["liberal"]),
-        fascist=_finalize_team_coord(team_stats["fascist"]),
-    )
-
-    # Finalize Budget telemetry summary
-    budget_summary = BudgetTelemetrySummary(
-        budget_tuple=budget_tuple,
-        nomination_rounds=nom_rounds,
-        voting_rounds=vote_rounds,
-        executive_rounds=exec_rounds,
-        legislation_spectator_rounds=spec_rounds,
-        max_messages_per_phase=max_msgs,
-        stages={
-            "nomination": _finalize_stage_telemetry(
-                stage_rounds_consumed["nomination"], nom_rounds
-            ),
-            "voting": _finalize_stage_telemetry(
-                stage_rounds_consumed["voting"], vote_rounds
-            ),
-            "executive": _finalize_stage_telemetry(
-                stage_rounds_consumed["executive"], exec_rounds
-            ),
-        },
-        direction_clockwise_count=cw_count,
-        direction_counter_clockwise_count=ccw_count,
-    )
-
-    flags = _build_covert_flags(
-        total_trust_messages=total_trust_messages,
-        extreme_score_count=extreme_score_count,
-        eligible_turns=silence_summary.eligible_turns,
-        active_silence=silence_summary.active_silence,
-        by_seat=silence_summary.by_seat,
-        by_role=silence_summary.by_role,
-        by_phase=silence_summary.by_phase,
-        cw_count=cw_count,
-        ccw_count=ccw_count,
-        thresholds=active_thresholds,
-    )
-
-    return GameMetricsReport(
+    analyzer = _GameMetricsAnalyzer(
+        header,
+        _index_judgments(judgments),
         game_id=game_id,
         cohort=cohort,
         seat_rotation=seat_rotation,
-        players=players,
-        outcome=outcome_dict,
-        budget_tuple=budget_tuple,
-        claims=claims_summary,
-        silence=silence_summary,
-        stances_and_commitments=stance_summary,
-        consistency=consistency_summary,
-        trust=trust_summary,
-        accusations=accusation_summary,
-        vote_intent_divergence=vote_intent_summary,
-        faction_coordination=faction_summary,
-        budget_telemetry=budget_summary,
-        covert_signal_flags=flags,
+        thresholds=active_thresholds,
     )
+    for frame in frames:
+        analyzer.process_frame(frame)
+    return analyzer.finalize()
 
 
 def _aggregate_group(

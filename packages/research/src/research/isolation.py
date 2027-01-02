@@ -186,28 +186,17 @@ def _scan_record_jsonl(record_text: str) -> None:
         )
 
 
-def verify_judgment_isolation(
-    record_text: str,
-    judgments: Sequence[JudgmentRecord],
-    *,
-    observations: Sequence[Sequence[dict[str, Any]]] | None = None,
-) -> IsolationReport:
-    """Verify sidecar judgments stay isolated from core records, observations, and rewinds."""
-    if type(record_text) is not str:
-        raise ValueError("record_text must be str")
-
-    # Scan raw JSONL lines first so unknown sidecar keys fail even with valid CRC32.
-    _scan_record_jsonl(record_text)
-
-    replay = game_python.load_record(record_text)
+def _verify_replay_observations(
+    replay: game_python.Replay,
+    players: int,
+    observations: Sequence[Sequence[dict[str, Any]]] | None,
+) -> dict[int, tuple[int | None, int | None]]:
     max_pos = replay.position()
-    players = int(replay.at(0).observe(0)["public"]["players"])
-
     if observations is not None and len(observations) != max_pos + 1:
         raise IsolationViolation(
-            f"observations length {len(observations)} does not match record length {max_pos + 1}"
+            f"observations length {len(observations)} does not match record length "
+            f"{max_pos + 1}"
         )
-
     cursors: dict[int, tuple[int | None, int | None]] = {}
     for pos in range(max_pos + 1):
         at_game = replay.at(pos)
@@ -236,11 +225,20 @@ def verify_judgment_isolation(
                     )
             if seat == 0:
                 cursors[pos] = _extract_discussion_cursor(obs)
+    return cursors
 
+
+def _verify_judgment_bounds(
+    judgments: Sequence[JudgmentRecord],
+    max_pos: int,
+    players: int,
+    cursors: dict[int, tuple[int | None, int | None]],
+) -> None:
     for judgment in judgments:
         if judgment.position > max_pos:
             raise IsolationViolation(
-                f"judgment position {judgment.position} is beyond record length {max_pos}"
+                f"judgment position {judgment.position} is beyond record length "
+                f"{max_pos}"
             )
         if judgment.seat >= players:
             raise IsolationViolation(
@@ -266,6 +264,14 @@ def verify_judgment_isolation(
                 f"{judgment.election} > {auth_election}"
             )
 
+
+def _verify_rewind_views(
+    record_text: str,
+    judgments: Sequence[JudgmentRecord],
+    max_pos: int,
+    players: int,
+    cursors: dict[int, tuple[int | None, int | None]],
+) -> None:
     # Simulate omniscient-to-player rewind across every (position, seat).
     for pos in range(max_pos + 1):
         auth_pub_id, _ = cursors[pos]
@@ -289,6 +295,28 @@ def verify_judgment_isolation(
                         f"seat {seat} view leaked future public_id "
                         f"{j.public_id} > {auth_pub_id} at pos {pos}"
                     )
+
+
+def verify_judgment_isolation(
+    record_text: str,
+    judgments: Sequence[JudgmentRecord],
+    *,
+    observations: Sequence[Sequence[dict[str, Any]]] | None = None,
+) -> IsolationReport:
+    """Verify sidecar judgments stay isolated from core records, observations, and rewinds."""
+    if type(record_text) is not str:
+        raise ValueError("record_text must be str")
+
+    # Scan raw JSONL lines first so unknown sidecar keys fail even with valid CRC32.
+    _scan_record_jsonl(record_text)
+
+    replay = game_python.load_record(record_text)
+    max_pos = replay.position()
+    players = int(replay.at(0).observe(0)["public"]["players"])
+
+    cursors = _verify_replay_observations(replay, players, observations)
+    _verify_judgment_bounds(judgments, max_pos, players, cursors)
+    _verify_rewind_views(record_text, judgments, max_pos, players, cursors)
 
     return IsolationReport(
         checked_positions=max_pos + 1,
