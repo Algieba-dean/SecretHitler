@@ -3,42 +3,9 @@
 from typing import Any, cast
 
 import pytest
+from helpers import make_protocol as _protocol
 
 from game_python import load_record, new_game
-
-
-def _protocol(
-    *,
-    version: int = 1,
-    nomination_rounds: int = 2,
-    voting_rounds: int = 4,
-    executive_rounds: int = 4,
-    legislation_spectator_rounds: int = 1,
-    max_messages_per_phase: int | None = None,
-    **category_overrides: bool,
-) -> dict[str, Any]:
-    categories = {
-        "policy_claim": True,
-        "power_claim": True,
-        "identity_claim": True,
-        "trust": True,
-        "challenge": True,
-        "deck_estimate": True,
-        "stance": True,
-        "proposal": True,
-        "inquiry": True,
-        "retract": True,
-    }
-    categories.update(category_overrides)
-    return {
-        "version": version,
-        "nomination_rounds": nomination_rounds,
-        "voting_rounds": voting_rounds,
-        "executive_rounds": executive_rounds,
-        "legislation_spectator_rounds": legislation_spectator_rounds,
-        "enabled_categories": categories,
-        "max_messages_per_phase": max_messages_per_phase,
-    }
 
 
 def _speak_round(

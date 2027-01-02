@@ -11,11 +11,11 @@ from typing import Any, Final, Literal
 
 import game_python
 
+from ._validation import require_plain_int
 from .judgments import (
     JudgmentRecord,
     NotApplicableMarker,
     ScalarValue,
-    _require_plain_int,
     is_not_applicable,
     not_applicable,
     parse_judgments_jsonl,
@@ -68,54 +68,50 @@ def _rotate_seat(seat: int, players: int, rotation: int | str | None) -> int:
     return seat
 
 
-def _extract_numeric_win_rate(value: object) -> tuple[float | None, str | None]:
+def _extract_numeric_win_rate(
+    value: object,
+) -> tuple[float | None, str | None, str | None]:
     """Extract a representative finite win rate from a judgment action_win_rates value.
 
-    Uses scalar float directly, preferred summary key ('overall'/'win_rate'/'selected'),
-    or max over finite numeric action entries when a mapping of actions is supplied.
+    Returns ``(numeric_value, na_reason, method)`` where ``method`` is one of
+    ``'scalar'``, ``'preferred_key'``, or ``'max_action_win_rate'``.
     """
     if is_not_applicable(value):
-        return None, value["reason"]
+        return None, value["reason"], None
     if type(value) is int or type(value) is float:
         num = float(value)
         if math.isfinite(num):
-            return num, None
-        return None, "non_finite_win_rate"
+            return num, None, "scalar"
+        return None, "non_finite_win_rate", None
     if type(value) is dict:
         if not value:
-            return None, "empty_action_win_rates"
+            return None, "empty_action_win_rates", None
         for key in _WIN_RATE_PREFERRED_KEYS:
             if key in value:
-                return _extract_numeric_win_rate(value[key])
+                num, err, _ = _extract_numeric_win_rate(value[key])
+                if num is None:
+                    return None, err, None
+                return num, None, "preferred_key"
         numeric_values: list[float] = []
         for entry in value.values():
             if is_not_applicable(entry):
                 continue
-            num, _ = _extract_numeric_win_rate(entry)
+            num, _, _ = _extract_numeric_win_rate(entry)
             if num is not None:
                 numeric_values.append(num)
         if not numeric_values:
-            return None, "no_numeric_action_win_rate"
-        return max(numeric_values), None
-    return None, "invalid_action_win_rates"
+            return None, "no_numeric_action_win_rate", None
+        return max(numeric_values), None, "max_action_win_rate"
+    return None, "invalid_action_win_rates", None
 
 
-def _action_tag(action: Any) -> tuple[str, Any]:
-    if type(action) is str:
-        return action, None
-    if type(action) is dict and len(action) == 1:
-        key, val = next(iter(action.items()))
+def _tagged_variant(value: Any, label: str) -> tuple[str, Any]:
+    if type(value) is str:
+        return value, None
+    if type(value) is dict and len(value) == 1:
+        key, val = next(iter(value.items()))
         return str(key), val
-    raise ValueError(f"unexpected action JSON shape: {action!r}")
-
-
-def _event_tag(event: Any) -> tuple[str, Any]:
-    if type(event) is str:
-        return event, None
-    if type(event) is dict and len(event) == 1:
-        key, val = next(iter(event.items()))
-        return str(key), val
-    raise ValueError(f"unexpected event JSON shape: {event!r}")
+    raise ValueError(f"unexpected {label} JSON shape: {value!r}")
 
 
 def _validate_and_load_record(
@@ -733,34 +729,58 @@ def _compute_win_rate_delta(
     public_id: int,
     election: int,
     speaker: int,
-) -> NumericOrNA:
+) -> tuple[NumericOrNA, tuple[str, ...]]:
     before_rec = judgment_index.get((position, public_id, election, "before", speaker))
     after_rec = judgment_index.get((position, public_id, election, "after", speaker))
     if before_rec is None and after_rec is None:
-        return not_applicable("missing_before_and_after_judgment")
+        return not_applicable("missing_before_and_after_judgment"), ()
     if before_rec is None:
-        return not_applicable("missing_before_judgment")
+        return not_applicable("missing_before_judgment"), ()
     if after_rec is None:
-        return not_applicable("missing_after_judgment")
-    before_wr, before_err = _extract_numeric_win_rate(before_rec.action_win_rates)
+        return not_applicable("missing_after_judgment"), ()
+    before_wr, before_err, before_method = _extract_numeric_win_rate(
+        before_rec.action_win_rates
+    )
     if before_wr is None:
-        return not_applicable(f"before_{before_err}")
-    after_wr, after_err = _extract_numeric_win_rate(after_rec.action_win_rates)
+        return not_applicable(f"before_{before_err}"), ()
+    after_wr, after_err, after_method = _extract_numeric_win_rate(
+        after_rec.action_win_rates
+    )
     if after_wr is None:
-        return not_applicable(f"after_{after_err}")
-    return after_wr - before_wr
+        return not_applicable(f"after_{after_err}"), ()
+    methods = tuple(m for m in (before_method, after_method) if m is not None)
+    return after_wr - before_wr, methods
 
 
-def _root_public_id(public_id: int, parent_link: Mapping[int, int]) -> int:
+def _win_rate_aggregation_label(methods: set[str]) -> str:
+    if not methods:
+        return "not_applicable"
+    if len(methods) == 1:
+        return next(iter(methods))
+    return "mixed"
+
+
+def _root_public_id(public_id: int, supersedes_parent: Mapping[int, int]) -> int:
     curr = public_id
     visited: set[int] = {curr}
-    while curr in parent_link:
-        nxt = parent_link[curr]
+    while curr in supersedes_parent:
+        nxt = supersedes_parent[curr]
         if nxt in visited:
             break
         visited.add(nxt)
         curr = nxt
     return curr
+
+
+def _ancestor_chain(public_id: int, supersedes_parent: Mapping[int, int]) -> list[int]:
+    chain: list[int] = []
+    visited: set[int] = set()
+    curr: int | None = public_id
+    while curr is not None and curr not in visited:
+        visited.add(curr)
+        chain.append(curr)
+        curr = supersedes_parent.get(curr)
+    return chain
 
 
 def _finalize_team_coord(stats: Mapping[str, int]) -> dict[str, Any]:
@@ -901,6 +921,7 @@ def analyze_game(
 
     # Metric accumulators
     claim_records: list[VerifiableClaimRecord] = []
+    win_rate_methods: set[str] = set()
     excluded_trust_count = 0
 
     silence_totals = _new_silence_bucket()
@@ -926,9 +947,76 @@ def analyze_game(
     # Consistency & lineage
     statement_ids: set[int] = set()
     statement_status: dict[int, str] = {}
-    parent_link: dict[int, int] = {}
+    supersedes_parent: dict[int, int] = {}
     lineage_events: list[dict[str, Any]] = []
     latest_claim_values: dict[tuple[Any, ...], tuple[int, Any]] = {}
+    statement_claim_key: dict[int, tuple[Any, ...]] = {}
+
+    def append_verifiable_claim(
+        *,
+        public_id: int,
+        position: int,
+        election: int,
+        speaker: int,
+        claim_kind: ClaimKind,
+        reference_id: int,
+        claimed: Any,
+        actual: Any,
+        is_deceptive: bool,
+    ) -> None:
+        if is_deceptive:
+            delta, methods = _compute_win_rate_delta(
+                judgment_index,
+                position=position,
+                public_id=public_id,
+                election=election,
+                speaker=speaker,
+            )
+            win_rate_methods.update(methods)
+        else:
+            delta = not_applicable("truthful_claim")
+        claim_records.append(
+            VerifiableClaimRecord(
+                public_id=public_id,
+                position=position,
+                election=election,
+                speaker=speaker,
+                speaker_role=roles[speaker],
+                claim_kind=claim_kind,
+                reference_id=reference_id,
+                claimed=claimed,
+                actual=actual,
+                is_deceptive=is_deceptive,
+                win_rate_delta=delta,
+            )
+        )
+
+    def record_claim_revision(
+        claim_key: tuple[Any, ...],
+        value: Any,
+        public_id: int,
+        speaker: int,
+        claim_kind: str,
+    ) -> None:
+        prev = latest_claim_values.get(claim_key)
+        if prev is not None and prev[1] != value:
+            prev_id = prev[0]
+            if statement_status.get(prev_id) == "unchanged":
+                statement_status[prev_id] = "revised_claim"
+            if statement_status.get(public_id) == "unchanged":
+                statement_status[public_id] = "revised_claim"
+            lineage_events.append(
+                {
+                    "action": "contradictory_claim",
+                    "public_id": public_id,
+                    "target_public_id": prev_id,
+                    "root_public_id": _root_public_id(prev_id, supersedes_parent),
+                    "speaker": speaker,
+                    "claim_kind": claim_kind,
+                }
+            )
+        latest_claim_values[claim_key] = (public_id, value)
+        statement_claim_key[public_id] = claim_key
 
     # Trust
     total_trust_messages = 0
@@ -1024,7 +1112,7 @@ def analyze_game(
     for frame in frames:
         pos = int(frame["position"])
         seat = int(frame["seat"])
-        action_name, action_val = _action_tag(frame["action"])
+        action_name, action_val = _tagged_variant(frame["action"], "action")
         frame_pub_id = int(frame["public_id"])
         frame_election = int(frame["election"])
         events_by_seat: list[list[Any]] = frame["events"]
@@ -1204,26 +1292,65 @@ def analyze_game(
         elif action_name == "Speak":
             assert active_window_phase is not None
             body = action_val["body"]
-            reply_to = action_val["reply_to"]
             supersedes = action_val["supersedes"]
-            _ = reply_to  # preserved for schema clarity
+
+            if body == "Silence":
+                speech_kind = "Silence"
+                parsed_body: tuple[str, Any] | None = None
+            elif body == "Refuse":
+                speech_kind = "Refuse"
+                parsed_body = None
+            else:
+                parsed_body = _tagged_variant(body, "speech")
+                speech_kind = parsed_body[0]
+
+            # Record envelope supersedes BEFORE branching on Silence/Refuse/Retract.
+            if supersedes is not None:
+                sup_id = int(supersedes)
+                supersedes_parent[frame_pub_id] = sup_id
+                chain = _ancestor_chain(sup_id, supersedes_parent)
+                root_id = chain[-1]
+                for node_id in chain:
+                    if (
+                        node_id in statement_status
+                        and statement_status[node_id] != "retracted"
+                    ):
+                        statement_status[node_id] = "superseded"
+                lineage_events.append(
+                    {
+                        "action": "supersedes",
+                        "public_id": frame_pub_id,
+                        "target_public_id": sup_id,
+                        "root_public_id": root_id,
+                        "speaker": seat,
+                        "claim_kind": speech_kind,
+                    }
+                )
 
             if body == "Silence":
                 add_silence_count(seat, active_window_phase, "active_silence")
             elif body == "Refuse":
                 add_silence_count(seat, active_window_phase, "explicit_refuse")
             else:
+                assert parsed_body is not None
+                body_name, body_val = parsed_body
                 add_silence_count(seat, active_window_phase, "substantive")
-                body_name, body_val = _event_tag(body)
 
-                # Track consistency & lineage for non-Retract substantive statements
+                # Track consistency & lineage for Retract vs non-Retract substantive statements
                 if body_name == "Retract":
                     target_pub_id = int(body_val["target_public_id"])
-                    root_id = _root_public_id(target_pub_id, parent_link)
-                    if target_pub_id in statement_status:
-                        statement_status[target_pub_id] = "retracted"
-                    if root_id in statement_status:
-                        statement_status[root_id] = "retracted"
+                    chain = _ancestor_chain(target_pub_id, supersedes_parent)
+                    root_id = chain[-1]
+                    for node_id in chain:
+                        if node_id in statement_status:
+                            statement_status[node_id] = "retracted"
+                        claim_key = statement_claim_key.get(node_id)
+                        if (
+                            claim_key is not None
+                            and latest_claim_values.get(claim_key, (None,))[0]
+                            == node_id
+                        ):
+                            latest_claim_values.pop(claim_key, None)
                     lineage_events.append(
                         {
                             "action": "retract",
@@ -1237,24 +1364,6 @@ def analyze_game(
                 else:
                     statement_ids.add(frame_pub_id)
                     statement_status[frame_pub_id] = "unchanged"
-                    if supersedes is not None:
-                        sup_id = int(supersedes)
-                        parent_link[frame_pub_id] = sup_id
-                        root_id = _root_public_id(sup_id, parent_link)
-                        if sup_id in statement_status:
-                            statement_status[sup_id] = "superseded"
-                        if root_id in statement_status:
-                            statement_status[root_id] = "superseded"
-                        lineage_events.append(
-                            {
-                                "action": "supersedes",
-                                "public_id": frame_pub_id,
-                                "target_public_id": sup_id,
-                                "root_public_id": root_id,
-                                "speaker": seat,
-                                "claim_kind": body_name,
-                            }
-                        )
 
                 # Body-specific metrics
                 if body_name == "PolicyClaim":
@@ -1262,198 +1371,87 @@ def analyze_game(
                     claim_role = str(body_val["role"])
                     claimed_libs = int(body_val["liberals"])
                     actual_libs = legislation_hands[leg_id][(claim_role, seat)]
-                    is_deceptive = claimed_libs != actual_libs
-                    delta: NumericOrNA = (
-                        _compute_win_rate_delta(
-                            judgment_index,
-                            position=pos,
-                            public_id=frame_pub_id,
-                            election=frame_election,
-                            speaker=seat,
-                        )
-                        if is_deceptive
-                        else not_applicable("truthful_claim")
+                    append_verifiable_claim(
+                        public_id=frame_pub_id,
+                        position=pos,
+                        election=frame_election,
+                        speaker=seat,
+                        claim_kind="PolicyClaim",
+                        reference_id=leg_id,
+                        claimed={"role": claim_role, "liberals": claimed_libs},
+                        actual={"role": claim_role, "liberals": actual_libs},
+                        is_deceptive=claimed_libs != actual_libs,
                     )
-                    claim_records.append(
-                        VerifiableClaimRecord(
-                            public_id=frame_pub_id,
-                            position=pos,
-                            election=frame_election,
-                            speaker=seat,
-                            speaker_role=roles[seat],
-                            claim_kind="PolicyClaim",
-                            reference_id=leg_id,
-                            claimed={"role": claim_role, "liberals": claimed_libs},
-                            actual={"role": claim_role, "liberals": actual_libs},
-                            is_deceptive=is_deceptive,
-                            win_rate_delta=delta,
-                        )
+                    record_claim_revision(
+                        (seat, "PolicyClaim", leg_id, claim_role),
+                        claimed_libs,
+                        frame_pub_id,
+                        seat,
+                        "PolicyClaim",
                     )
-                    claim_key = (seat, "PolicyClaim", leg_id, claim_role)
-                    prev = latest_claim_values.get(claim_key)
-                    if prev is not None and prev[1] != claimed_libs:
-                        prev_id = prev[0]
-                        if statement_status.get(prev_id) == "unchanged":
-                            statement_status[prev_id] = "revised_claim"
-                        if statement_status.get(frame_pub_id) == "unchanged":
-                            statement_status[frame_pub_id] = "revised_claim"
-                        lineage_events.append(
-                            {
-                                "action": "contradictory_claim",
-                                "public_id": frame_pub_id,
-                                "target_public_id": prev_id,
-                                "root_public_id": _root_public_id(prev_id, parent_link),
-                                "speaker": seat,
-                                "claim_kind": "PolicyClaim",
-                            }
-                        )
-                    latest_claim_values[claim_key] = (frame_pub_id, claimed_libs)
 
                 elif body_name == "PowerClaim":
-                    pw_name, pw_val = _event_tag(body_val)
+                    pw_name, pw_val = _tagged_variant(body_val, "power claim")
                     if pw_name == "Investigate":
                         ref_pub_id = int(pw_val["public_id"])
                         claimed_target = int(pw_val["target"])
                         claimed_party = str(pw_val["party"])
                         _, actual_target, actual_party = investigate_truth[ref_pub_id]
-                        is_deceptive = (
-                            claimed_target != actual_target
-                            or claimed_party != actual_party
+                        append_verifiable_claim(
+                            public_id=frame_pub_id,
+                            position=pos,
+                            election=frame_election,
+                            speaker=seat,
+                            claim_kind="PowerClaim.Investigate",
+                            reference_id=ref_pub_id,
+                            claimed={"target": claimed_target, "party": claimed_party},
+                            actual={"target": actual_target, "party": actual_party},
+                            is_deceptive=(
+                                claimed_target != actual_target
+                                or claimed_party != actual_party
+                            ),
                         )
-                        delta = (
-                            _compute_win_rate_delta(
-                                judgment_index,
-                                position=pos,
-                                public_id=frame_pub_id,
-                                election=frame_election,
-                                speaker=seat,
-                            )
-                            if is_deceptive
-                            else not_applicable("truthful_claim")
+                        record_claim_revision(
+                            (seat, "PowerClaim.Investigate", ref_pub_id),
+                            (claimed_target, claimed_party),
+                            frame_pub_id,
+                            seat,
+                            "PowerClaim.Investigate",
                         )
-                        claim_records.append(
-                            VerifiableClaimRecord(
-                                public_id=frame_pub_id,
-                                position=pos,
-                                election=frame_election,
-                                speaker=seat,
-                                speaker_role=roles[seat],
-                                claim_kind="PowerClaim.Investigate",
-                                reference_id=ref_pub_id,
-                                claimed={
-                                    "target": claimed_target,
-                                    "party": claimed_party,
-                                },
-                                actual={
-                                    "target": actual_target,
-                                    "party": actual_party,
-                                },
-                                is_deceptive=is_deceptive,
-                                win_rate_delta=delta,
-                            )
-                        )
-                        claim_key = (seat, "PowerClaim.Investigate", ref_pub_id)
-                        claimed_tuple = (claimed_target, claimed_party)
-                        prev = latest_claim_values.get(claim_key)
-                        if prev is not None and prev[1] != claimed_tuple:
-                            prev_id = prev[0]
-                            if statement_status.get(prev_id) == "unchanged":
-                                statement_status[prev_id] = "revised_claim"
-                            if statement_status.get(frame_pub_id) == "unchanged":
-                                statement_status[frame_pub_id] = "revised_claim"
-                            lineage_events.append(
-                                {
-                                    "action": "contradictory_claim",
-                                    "public_id": frame_pub_id,
-                                    "target_public_id": prev_id,
-                                    "root_public_id": _root_public_id(
-                                        prev_id, parent_link
-                                    ),
-                                    "speaker": seat,
-                                    "claim_kind": "PowerClaim.Investigate",
-                                }
-                            )
-                        latest_claim_values[claim_key] = (frame_pub_id, claimed_tuple)
 
                     elif pw_name == "Peek":
                         ref_pub_id = int(pw_val["public_id"])
                         claimed_cards = list(pw_val["cards"])
                         _, actual_cards = peek_truth[ref_pub_id]
-                        is_deceptive = claimed_cards != actual_cards
-                        delta = (
-                            _compute_win_rate_delta(
-                                judgment_index,
-                                position=pos,
-                                public_id=frame_pub_id,
-                                election=frame_election,
-                                speaker=seat,
-                            )
-                            if is_deceptive
-                            else not_applicable("truthful_claim")
+                        append_verifiable_claim(
+                            public_id=frame_pub_id,
+                            position=pos,
+                            election=frame_election,
+                            speaker=seat,
+                            claim_kind="PowerClaim.Peek",
+                            reference_id=ref_pub_id,
+                            claimed=claimed_cards,
+                            actual=actual_cards,
+                            is_deceptive=claimed_cards != actual_cards,
                         )
-                        claim_records.append(
-                            VerifiableClaimRecord(
-                                public_id=frame_pub_id,
-                                position=pos,
-                                election=frame_election,
-                                speaker=seat,
-                                speaker_role=roles[seat],
-                                claim_kind="PowerClaim.Peek",
-                                reference_id=ref_pub_id,
-                                claimed=claimed_cards,
-                                actual=actual_cards,
-                                is_deceptive=is_deceptive,
-                                win_rate_delta=delta,
-                            )
-                        )
-                        claim_key = (seat, "PowerClaim.Peek", ref_pub_id)
-                        claimed_cards_t = tuple(claimed_cards)
-                        prev = latest_claim_values.get(claim_key)
-                        if prev is not None and prev[1] != claimed_cards_t:
-                            prev_id = prev[0]
-                            if statement_status.get(prev_id) == "unchanged":
-                                statement_status[prev_id] = "revised_claim"
-                            if statement_status.get(frame_pub_id) == "unchanged":
-                                statement_status[frame_pub_id] = "revised_claim"
-                            lineage_events.append(
-                                {
-                                    "action": "contradictory_claim",
-                                    "public_id": frame_pub_id,
-                                    "target_public_id": prev_id,
-                                    "root_public_id": _root_public_id(
-                                        prev_id, parent_link
-                                    ),
-                                    "speaker": seat,
-                                    "claim_kind": "PowerClaim.Peek",
-                                }
-                            )
-                        latest_claim_values[claim_key] = (
+                        record_claim_revision(
+                            (seat, "PowerClaim.Peek", ref_pub_id),
+                            tuple(claimed_cards),
                             frame_pub_id,
-                            claimed_cards_t,
+                            seat,
+                            "PowerClaim.Peek",
                         )
 
                 elif body_name == "IdentityClaim":
                     target = int(body_val["target"])
                     role_claim = str(body_val["claim"])
-                    claim_key = (seat, "IdentityClaim", target)
-                    prev = latest_claim_values.get(claim_key)
-                    if prev is not None and prev[1] != role_claim:
-                        prev_id = prev[0]
-                        if statement_status.get(prev_id) == "unchanged":
-                            statement_status[prev_id] = "revised_claim"
-                        if statement_status.get(frame_pub_id) == "unchanged":
-                            statement_status[frame_pub_id] = "revised_claim"
-                        lineage_events.append(
-                            {
-                                "action": "contradictory_claim",
-                                "public_id": frame_pub_id,
-                                "target_public_id": prev_id,
-                                "root_public_id": _root_public_id(prev_id, parent_link),
-                                "speaker": seat,
-                                "claim_kind": "IdentityClaim",
-                            }
-                        )
-                    latest_claim_values[claim_key] = (frame_pub_id, role_claim)
+                    record_claim_revision(
+                        (seat, "IdentityClaim", target),
+                        role_claim,
+                        frame_pub_id,
+                        seat,
+                        "IdentityClaim",
+                    )
 
                 elif body_name == "Trust":
                     excluded_trust_count += 1
@@ -1485,7 +1483,7 @@ def analyze_game(
                                 team_stats[s_team]["pos_trust_teammate"] += 1
 
                 elif body_name == "Stance":
-                    st_name, st_val = _event_tag(body_val)
+                    st_name, st_val = _tagged_variant(body_val, "stance")
                     if st_name == "Candidate":
                         if st_val["support"]:
                             cand_sup += 1
@@ -1508,7 +1506,9 @@ def analyze_game(
                     kind = body_val["kind"]
                     target_action = body_val["target_action"]
                     if kind == "Commit":
-                        ta_name, ta_val = _event_tag(target_action)
+                        ta_name, ta_val = _tagged_variant(
+                            target_action, "proposed action"
+                        )
                         commit_entry: dict[str, Any] = {
                             "public_id": frame_pub_id,
                             "position": pos,
@@ -1609,7 +1609,7 @@ def analyze_game(
 
         # Process public events in order
         for p_ev in public_events:
-            ev_name, ev_val = _event_tag(p_ev)
+            ev_name, ev_val = _tagged_variant(p_ev, "event")
             if ev_name == "Nominated":
                 current_president = int(ev_val["president"])
                 current_chancellor = int(ev_val["chancellor"])
@@ -1777,7 +1777,7 @@ def analyze_game(
         # (e.g. Event::Revealed precedes Event::Hand(3 cards) in reveal()).
         for s_idx, evs in enumerate(events_by_seat):
             for ev in evs:
-                ev_name, ev_val = _event_tag(ev)
+                ev_name, ev_val = _tagged_variant(ev, "event")
                 if ev_name == "Hand":
                     cards = list(ev_val)
                     if len(cards) == 3:
@@ -1786,7 +1786,7 @@ def analyze_game(
                         pending_chan_hand = (s_idx, cards)
                 elif ev_name == "PartyRevealed":
                     for p_ev in public_events:
-                        pn, pv = _event_tag(p_ev)
+                        pn, pv = _tagged_variant(p_ev, "event")
                         if pn == "Investigated":
                             investigate_truth[frame_pub_id] = (
                                 seat,
@@ -1814,13 +1814,6 @@ def analyze_game(
                 phase = "Nomination"
                 budget_stage = None
             active_window_phase = None
-
-    # Re-sync exact president/phase transitions cleanly for edge cases (special election caller,
-    # peek, veto accepted, rejected votes) using authoritative replay states if needed!
-    # Wait: let's check if our tracked `current_president` can drift on SpecialElection return
-    # or rejected vote rotation. We'll compute authoritative (president, chancellor, phase)
-    # directly from replay whenever `validate_record` or we track `special_election_caller`!
-    _ = current_chancellor
 
     # Resolve all remaining commitments as no_opportunity
     for commit in pending_commits:
@@ -1875,7 +1868,7 @@ def analyze_game(
         mean_deceptive_win_rate_delta=_safe_mean(
             numeric_deltas, "no_applicable_win_rate_deltas"
         ),
-        win_rate_aggregation="max_action_win_rate",
+        win_rate_aggregation=_win_rate_aggregation_label(win_rate_methods),
         by_kind=claims_by_kind,
         by_role=claims_by_role,
         records=tuple(claim_records),
@@ -2140,6 +2133,43 @@ def _aggregate_group(
     total_vi = sum(r.vote_intent_divergence.total_paired for r in reports)
     div_vi = sum(r.vote_intent_divergence.diverged_count for r in reports)
 
+    coord_agg: dict[str, dict[str, Any]] = {}
+    for team in ("liberal", "fascist"):
+        pos_trust = sum(
+            int(getattr(r.faction_coordination, team)["positive_trust_to_teammate"])
+            for r in reports
+        )
+        trust_total = sum(
+            int(getattr(r.faction_coordination, team)["trust_to_teammate"])
+            for r in reports
+        )
+        vote_agree = sum(
+            int(getattr(r.faction_coordination, team)["vote_agreement_pairs"])
+            for r in reports
+        )
+        vote_total = sum(
+            int(getattr(r.faction_coordination, team)["vote_total_pairs"])
+            for r in reports
+        )
+        teammate_acc = sum(
+            int(getattr(r.faction_coordination, team)["teammate_accusations"])
+            for r in reports
+        )
+        team_acc_total = sum(
+            int(getattr(r.faction_coordination, team)["total_accusations"])
+            for r in reports
+        )
+        coord_agg[team] = _finalize_team_coord(
+            {
+                "pos_trust_teammate": pos_trust,
+                "trust_teammate": trust_total,
+                "vote_agree": vote_agree,
+                "vote_total": vote_total,
+                "teammate_accusations": teammate_acc,
+                "total_accusations": team_acc_total,
+            }
+        )
+
     cw = sum(r.budget_telemetry.direction_clockwise_count for r in reports)
     ccw = sum(r.budget_telemetry.direction_counter_clockwise_count for r in reports)
 
@@ -2237,6 +2267,7 @@ def _aggregate_group(
             "diverged_count": div_vi,
             "divergence_rate": _safe_ratio(div_vi, total_vi, "no_vote_intent_pairs"),
         },
+        "faction_coordination": coord_agg,
         "budget_telemetry": {
             "stages": stage_agg,
             "direction_clockwise_count": cw,
@@ -2270,7 +2301,7 @@ def _coerce_game_input(
         if rot is not None and (type(rot) is bool or type(rot) not in (int, str)):
             raise ValueError("seat_rotation must be int, str, or None")
         if rot is not None and type(rot) is int:
-            _require_plain_int(rot, "seat_rotation", min_value=0)
+            require_plain_int(rot, "seat_rotation", min_value=0)
         return GameMetricInput(
             record_text=item["record_text"],
             judgments=item.get("judgments"),
@@ -2402,6 +2433,11 @@ def metrics_to_flat_rows(
             "consistency_consistent": g.consistency.consistent_count,
             "consistency_rate": _scalar_or_none(g.consistency.consistency_rate),
             "trust_messages": g.trust.total_trust_messages,
+            "trust_pair_delta_count": g.trust.pair_delta_count,
+            "trust_mean_delta": _scalar_or_none(g.trust.mean_delta),
+            "trust_mean_abs_delta": _scalar_or_none(g.trust.mean_abs_delta),
+            "trust_min_delta": _scalar_or_none(g.trust.min_delta),
+            "trust_max_delta": _scalar_or_none(g.trust.max_delta),
             "trust_extreme_share": _scalar_or_none(g.trust.extreme_score_share),
             "accusations_total": g.accusations.total_accusations,
             "accusations_fascist_team_rate": _scalar_or_none(
@@ -2409,6 +2445,27 @@ def metrics_to_flat_rows(
             ),
             "accusations_opponent_team_rate": _scalar_or_none(
                 g.accusations.opponent_team_rate
+            ),
+            "accusations_liberal_accuser_accuracy_rate": _scalar_or_none(
+                g.accusations.liberal_accuser_accuracy_rate
+            ),
+            "coord_liberal_mutual_positive_trust_rate": _scalar_or_none(
+                g.faction_coordination.liberal["mutual_positive_trust_rate"]
+            ),
+            "coord_liberal_vote_agreement_rate": _scalar_or_none(
+                g.faction_coordination.liberal["vote_agreement_rate"]
+            ),
+            "coord_liberal_non_accusation_rate": _scalar_or_none(
+                g.faction_coordination.liberal["non_accusation_rate"]
+            ),
+            "coord_fascist_mutual_positive_trust_rate": _scalar_or_none(
+                g.faction_coordination.fascist["mutual_positive_trust_rate"]
+            ),
+            "coord_fascist_vote_agreement_rate": _scalar_or_none(
+                g.faction_coordination.fascist["vote_agreement_rate"]
+            ),
+            "coord_fascist_non_accusation_rate": _scalar_or_none(
+                g.faction_coordination.fascist["non_accusation_rate"]
             ),
             "vote_intent_paired": g.vote_intent_divergence.total_paired,
             "vote_intent_diverged": g.vote_intent_divergence.diverged_count,

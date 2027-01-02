@@ -49,6 +49,25 @@ enum Choice {
     Category(SpeechCategory),
 }
 
+#[derive(Clone, Copy)]
+enum StanceKind {
+    Candidate,
+    Government,
+    VoteIntent,
+}
+
+#[derive(Clone, Copy)]
+enum ProposedActionKind {
+    RequestVeto,
+    AcceptVeto,
+    RejectVeto,
+    Nominate,
+    Investigate,
+    SpecialElection,
+    Execute,
+    Vote,
+}
+
 // Uniform play needs only the legal subset of the player's inputs.
 struct RandomPlayer(StdRng);
 
@@ -78,9 +97,7 @@ impl RandomPlayer {
                 }
                 SpeechCategory::Challenge => !opts.all_targets.is_empty(),
                 SpeechCategory::Stance => {
-                    !opts.living_targets.is_empty()
-                        || opts.all_targets.len() >= 2
-                        || matches!(phase, Phase::Voting(_))
+                    !opts.living_targets.is_empty() || matches!(phase, Phase::Voting(_))
                 }
                 SpeechCategory::Proposal => true,
                 SpeechCategory::Inquiry => !opts.living_targets.is_empty(),
@@ -242,28 +259,28 @@ impl RandomPlayer {
             SpeechCategory::Stance => {
                 let mut variants = Vec::with_capacity(3);
                 if !opts.living_targets.is_empty() {
-                    variants.push(0u8);
+                    variants.push(StanceKind::Candidate);
                 }
-                if opts.all_targets.len() >= 2 {
-                    variants.push(1u8);
+                if opts.living_targets.len() >= 2 {
+                    variants.push(StanceKind::Government);
                 }
                 if matches!(phase, Phase::Voting(_)) {
-                    variants.push(2u8);
+                    variants.push(StanceKind::VoteIntent);
                 }
                 let stance = match *variants.choose(&mut self.0)? {
-                    0 => StanceBody::Candidate {
+                    StanceKind::Candidate => StanceBody::Candidate {
                         target: *opts.living_targets.choose(&mut self.0)?,
                         support: self.0.random_bool(0.5),
                     },
-                    1 => {
-                        let (president, chancellor) = self.distinct_pair(&opts.all_targets);
+                    StanceKind::Government => {
+                        let (president, chancellor) = self.distinct_pair(&opts.living_targets);
                         StanceBody::Government {
                             president,
                             chancellor,
                             support: self.0.random_bool(0.5),
                         }
                     }
-                    _ => StanceBody::VoteIntent {
+                    StanceKind::VoteIntent => StanceBody::VoteIntent {
                         ballot: self.random_ballot(),
                     },
                 };
@@ -277,23 +294,40 @@ impl RandomPlayer {
                 } else {
                     ProposalKind::Commit
                 };
-                let mut action_kinds = vec![0u8, 1u8, 2u8]; // RequestVeto, AcceptVeto, RejectVeto
+                let mut action_kinds = vec![
+                    ProposedActionKind::RequestVeto,
+                    ProposedActionKind::AcceptVeto,
+                    ProposedActionKind::RejectVeto,
+                ];
                 if !opts.living_targets.is_empty() {
-                    action_kinds.extend([3, 4, 5, 6]); // Nominate, Investigate, SpecialElection, Execute
+                    action_kinds.extend([
+                        ProposedActionKind::Nominate,
+                        ProposedActionKind::Investigate,
+                        ProposedActionKind::SpecialElection,
+                        ProposedActionKind::Execute,
+                    ]);
                 }
-                if opts.all_targets.len() >= 2 {
-                    action_kinds.push(7); // Vote
+                if opts.living_targets.len() >= 2 {
+                    action_kinds.push(ProposedActionKind::Vote);
                 }
                 let target_action = match *action_kinds.choose(&mut self.0)? {
-                    0 => ProposedAction::RequestVeto,
-                    1 => ProposedAction::AcceptVeto,
-                    2 => ProposedAction::RejectVeto,
-                    3 => ProposedAction::Nominate(*opts.living_targets.choose(&mut self.0)?),
-                    4 => ProposedAction::Investigate(*opts.living_targets.choose(&mut self.0)?),
-                    5 => ProposedAction::SpecialElection(*opts.living_targets.choose(&mut self.0)?),
-                    6 => ProposedAction::Execute(*opts.living_targets.choose(&mut self.0)?),
-                    _ => {
-                        let (president, chancellor) = self.distinct_pair(&opts.all_targets);
+                    ProposedActionKind::RequestVeto => ProposedAction::RequestVeto,
+                    ProposedActionKind::AcceptVeto => ProposedAction::AcceptVeto,
+                    ProposedActionKind::RejectVeto => ProposedAction::RejectVeto,
+                    ProposedActionKind::Nominate => {
+                        ProposedAction::Nominate(*opts.living_targets.choose(&mut self.0)?)
+                    }
+                    ProposedActionKind::Investigate => {
+                        ProposedAction::Investigate(*opts.living_targets.choose(&mut self.0)?)
+                    }
+                    ProposedActionKind::SpecialElection => {
+                        ProposedAction::SpecialElection(*opts.living_targets.choose(&mut self.0)?)
+                    }
+                    ProposedActionKind::Execute => {
+                        ProposedAction::Execute(*opts.living_targets.choose(&mut self.0)?)
+                    }
+                    ProposedActionKind::Vote => {
+                        let (president, chancellor) = self.distinct_pair(&opts.living_targets);
                         ProposedAction::Vote {
                             president,
                             chancellor,

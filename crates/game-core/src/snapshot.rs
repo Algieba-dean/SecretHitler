@@ -42,11 +42,15 @@ impl Game {
         self.actions.len()
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        let (version, group, protocol) = match &self.comm {
+    pub(crate) fn version_envelope(&self) -> (u32, Group, Option<Protocol>) {
+        match &self.comm {
             None => (GROUP_A_VERSION, Group::A, None),
             Some(comm) => (GROUP_B_VERSION, Group::B, Some(comm.protocol)),
-        };
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let (version, group, protocol) = self.version_envelope();
         Snapshot {
             version,
             rules: 1,
@@ -108,7 +112,11 @@ impl<'de> Deserialize<'de> for Snapshot {
             prefix.opening,
             inputs.protocol,
         )
-        .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
+        .map_err(|error| {
+            D::Error::custom(format!(
+                "snapshot position 0: invalid snapshot configuration ({error:?})"
+            ))
+        })?;
         let mut orders = prefix.shuffles.into_iter();
         for (idx, (seat, action)) in prefix.actions.into_iter().enumerate() {
             let pos = idx + 1;

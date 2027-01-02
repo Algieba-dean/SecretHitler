@@ -9,11 +9,11 @@ from typing import Any, Final
 
 import game_python
 
+from ._validation import require_plain_int
 from .judgments import (
     FORBIDDEN_BATCH_ORDER_KEYS,
     JUDGMENT_FIELDS,
     JudgmentRecord,
-    _require_plain_int,
     is_not_applicable,
 )
 
@@ -124,9 +124,9 @@ def player_view_at(
     """Rewind a record to ``position`` and expose only ``seat``'s non-future state."""
     if type(record_text) is not str:
         raise ValueError("record_text must be str")
-    checked_pos = _require_plain_int(position, "position", min_value=0)
-    checked_seat = _require_plain_int(seat, "seat", min_value=0)
-    checked_req_seat = _require_plain_int(
+    checked_pos = require_plain_int(position, "position", min_value=0)
+    checked_seat = require_plain_int(seat, "seat", min_value=0)
+    checked_req_seat = require_plain_int(
         requested_judgment_seat, "requested_judgment_seat", min_value=0, allow_none=True
     )
     assert checked_pos is not None and checked_seat is not None

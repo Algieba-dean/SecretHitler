@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, TypedDict, TypeGuard
 
+from ._validation import require_plain_int
+
 SCHEMA_VERSION: Final[int] = 1
 
 JUDGMENT_FIELDS: Final[tuple[str, ...]] = (
@@ -64,22 +66,6 @@ _REQUIRED_RECORD_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _require_plain_int(
-    value: object,
-    name: str,
-    *,
-    min_value: int = 0,
-    allow_none: bool = False,
-) -> int | None:
-    if value is None and allow_none:
-        return None
-    if type(value) is not int:
-        raise ValueError(f"{name} must be a plain int, got {type(value).__name__}")
-    if value < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {value}")
-    return value
-
-
 def _require_nonempty_str(value: object, name: str) -> str:
     if type(value) is not str or not value.strip():
         raise ValueError(f"{name} must be a non-empty str")
@@ -92,7 +78,7 @@ def _validate_seats(seats: Sequence[int]) -> list[int]:
     validated: list[int] = []
     seen: set[int] = set()
     for seat in seats:
-        checked = _require_plain_int(seat, "seat", min_value=0)
+        checked = require_plain_int(seat, "seat", min_value=0)
         assert checked is not None
         if checked in seen:
             raise ValueError(f"duplicate seat {checked}")
@@ -232,22 +218,22 @@ class JudgmentRecord:
                 f"judgment record schema mismatch: missing={missing}, extra={extra}"
             )
 
-        schema_version = _require_plain_int(
+        schema_version = require_plain_int(
             data["schema_version"], "schema_version", min_value=1
         )
         assert schema_version is not None
         if schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported judgment schema_version: {schema_version}")
 
-        position = _require_plain_int(data["position"], "position", min_value=0)
+        position = require_plain_int(data["position"], "position", min_value=0)
         assert position is not None
-        public_id = _require_plain_int(
+        public_id = require_plain_int(
             data["public_id"], "public_id", min_value=0, allow_none=True
         )
-        election = _require_plain_int(
+        election = require_plain_int(
             data["election"], "election", min_value=1, allow_none=True
         )
-        seat = _require_plain_int(data["seat"], "seat", min_value=0)
+        seat = require_plain_int(data["seat"], "seat", min_value=0)
         assert seat is not None
         event_kind = _require_nonempty_str(data["event_kind"], "event_kind")
 
@@ -267,7 +253,7 @@ class JudgmentRecord:
                 raise ValueError("batch_size must be None for event_scope='message'")
             batch_size: int | None = None
         else:
-            batch_size = _require_plain_int(raw_batch_size, "batch_size", min_value=1)
+            batch_size = require_plain_int(raw_batch_size, "batch_size", min_value=1)
 
         fields = {name: _validate_value(data[name], name) for name in JUDGMENT_FIELDS}
         return cls(
@@ -320,12 +306,12 @@ class JudgmentLogger:
         provider_after: JudgmentProvider,
         seats: Sequence[int],
     ) -> list[JudgmentRecord]:
-        checked_pos = _require_plain_int(position, "position", min_value=0)
+        checked_pos = require_plain_int(position, "position", min_value=0)
         assert checked_pos is not None
-        checked_public_id = _require_plain_int(
+        checked_public_id = require_plain_int(
             public_id, "public_id", min_value=0, allow_none=True
         )
-        checked_election = _require_plain_int(
+        checked_election = require_plain_int(
             election, "election", min_value=1, allow_none=True
         )
         checked_kind = _require_nonempty_str(event_kind, "event_kind")
@@ -402,7 +388,7 @@ class JudgmentLogger:
         seats: Sequence[int],
     ) -> list[JudgmentRecord]:
         """Log exactly one before and one after group for a simultaneous batch."""
-        checked_batch_size = _require_plain_int(batch_size, "batch_size", min_value=1)
+        checked_batch_size = require_plain_int(batch_size, "batch_size", min_value=1)
         assert checked_batch_size is not None
         return self._append_group(
             position=position,

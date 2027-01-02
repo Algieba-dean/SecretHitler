@@ -149,6 +149,27 @@ fn audit_group_b(game: &Game, players: u8, dead: &[Seat]) -> Result<u64, TestCas
         d.round,
         d.max_rounds
     );
+    let is_skipped_window = d.subphase == DiscussionSubphase::ActOrWait
+        && d.max_rounds == 0
+        && matches!(
+            state.phase,
+            Phase::Executive(Power::Peek)
+                | Phase::PresidentDiscard
+                | Phase::ChancellorDiscard
+                | Phase::VetoResponse
+                | Phase::ForcedDiscard
+        );
+    if is_skipped_window {
+        prop_assert_eq!(d.round, 0, "skipped window must have round 0");
+    } else if state.phase != Phase::Terminal {
+        prop_assert!(
+            d.round >= 1,
+            "active window {:?}/{:?} must have round >= 1, got {}",
+            state.phase,
+            d.subphase,
+            d.round
+        );
+    }
     if let Some(speaker) = d.speaker {
         prop_assert!(
             !dead.contains(&speaker),
@@ -200,6 +221,7 @@ fn audit_record_group_b(
             action
         );
         let prev_phase = game.public().phase;
+        let prev_tracker = game.public().tracker;
         let prev_obs = game.observe(seat).unwrap();
         if matches!(action, Action::Speak(_)) {
             prop_assert!(prev_obs.speech_options.is_some());
@@ -209,6 +231,7 @@ fn audit_record_group_b(
         if let Action::Execute(target) = action {
             dead.push(target);
         }
+        let did_shuffle = shuffle.is_some();
         if let Some(deck) = shuffle {
             game.step_with_shuffle(seat, action, deck)
         } else {
@@ -239,6 +262,38 @@ fn audit_record_group_b(
                     public_id,
                     prev_public_id + 1,
                     "investigate public_id mismatch"
+                );
+            }
+            Action::Execute(_) => {
+                // Executed (+1), plus Ended (+1) if executing Hitler ends the game.
+                let expected = if next_phase == Phase::Terminal { 2 } else { 1 };
+                prop_assert_eq!(
+                    public_id,
+                    prev_public_id + expected,
+                    "execute public_id mismatch"
+                );
+            }
+            Action::SpecialElection(_) => {
+                prop_assert_eq!(
+                    public_id,
+                    prev_public_id + 1,
+                    "special election public_id mismatch"
+                );
+            }
+            Action::RequestVeto | Action::RejectVeto => {
+                prop_assert_eq!(public_id, prev_public_id + 1, "{:?}", action);
+            }
+            Action::AcceptVeto => {
+                // VetoAccepted (+1), plus Enacted (+1) on chaos, Shuffled (+1) if shuffled,
+                // and Ended (+1) if chaos reached 5L or 6F.
+                let expected = 1
+                    + u64::from(prev_tracker == 2)
+                    + u64::from(did_shuffle)
+                    + u64::from(next_phase == Phase::Terminal);
+                prop_assert_eq!(
+                    public_id,
+                    prev_public_id + expected,
+                    "accept veto public_id mismatch"
                 );
             }
             Action::Vote(_) if matches!(next_phase, Phase::Voting(_)) => {

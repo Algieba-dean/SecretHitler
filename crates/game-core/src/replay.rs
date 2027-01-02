@@ -1,7 +1,6 @@
 use crate::{
     Action, Error, Event, Game, Group, Opening, Outcome, Policy, Protocol, Seat, Snapshot,
-    legislation::ShuffleSource,
-    snapshot::{GROUP_A_VERSION, GROUP_B_VERSION, valid_version_envelope},
+    legislation::ShuffleSource, snapshot::valid_version_envelope,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,10 +110,7 @@ impl Game {
 
     /// Omniscient UTF-8 JSON Lines. Only build these on demand.
     pub fn record(&self) -> Result<String, ReplayError> {
-        let (version, group, protocol) = match &self.comm {
-            None => (GROUP_A_VERSION, Group::A, None),
-            Some(comm) => (GROUP_B_VERSION, Group::B, Some(comm.protocol)),
-        };
+        let (version, group, protocol) = self.version_envelope();
         let header = Header {
             kind: "full".into(),
             version,
