@@ -11,8 +11,8 @@ fn rejects_unsupported_configurations() {
     let mut config = Config::new(5);
     assert_eq!(config.group, Group::A);
     assert_eq!(config.rules, 1);
-    config.group = Group::B;
-    assert!(matches!(new_game(config), Err(Error::Group)));
+    config.protocol = Some(Protocol::standard());
+    assert!(matches!(new_game(config), Err(Error::Protocol)));
     let mut config = Config::new(5);
     config.rules = 2;
     assert!(matches!(new_game(config), Err(Error::Rules)));

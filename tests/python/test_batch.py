@@ -45,12 +45,12 @@ def test_summary_retains_interrupted_games_and_explicit_opening() -> None:
     game, _, _ = run_random(6, seed=7, policy_seed=19)
     tasks = {
         "stop": {"players": 6, "opening": game.opening(), "max_steps": 2},
-        "unsupported": {"players": 7, "group": "B"},
+        "unsupported": {"players": 7, "rules": 2},
         "ok": {"players": 8},
     }
     batch = run_batch(tasks, workers=2)
     assert set(batch["results"]) == {"ok"}
-    assert batch["anomalies"]["unsupported"]["actual"] == "Group"
+    assert batch["anomalies"]["unsupported"]["actual"] == "Rules"
     failure = batch["anomalies"]["stop"]
     replay = load_record(failure["record"])
     assert replay.position() == 2

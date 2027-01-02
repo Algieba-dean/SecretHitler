@@ -37,8 +37,17 @@ struct Header {
 
 impl Header {
     fn start(&self) -> Result<Game, ReplayError> {
-        Game::from_opening(self.rules, self.group, self.seed, self.opening.clone())
-            .map_err(|_| error(0, "incompatible or invalid opening"))
+        if self.group != Group::A {
+            return Err(error(0, "incompatible group for version 1 record"));
+        }
+        Game::from_opening(
+            self.rules,
+            self.group,
+            self.seed,
+            self.opening.clone(),
+            None,
+        )
+        .map_err(|_| error(0, "incompatible or invalid opening"))
     }
 }
 
@@ -89,6 +98,9 @@ impl Game {
 
     /// Omniscient UTF-8 JSON Lines. Only build these on demand.
     pub fn record(&self) -> Result<String, ReplayError> {
+        if self.comm.is_some() {
+            return Err(error(0, "group B replay not supported yet"));
+        }
         let header = Header {
             kind: "full".into(),
             version: 1,

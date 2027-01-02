@@ -1,9 +1,15 @@
+mod communication;
 mod election;
 mod executive;
 mod legislation;
 mod replay;
 mod snapshot;
 
+use communication::CommunicationState;
+pub use communication::{
+    ClaimRole, Direction, DiscussionState, DiscussionSubphase, EnabledCategories, Protocol, Speech,
+    SpeechBody, SpeechOptions,
+};
 use legislation::ShuffleSource;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 pub use replay::{Replay, ReplayError, Summary};
@@ -23,6 +29,8 @@ pub struct Config {
     pub rules: u32,
     pub seed: Option<u64>,
     pub opening: Option<Opening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
 }
 
 impl Config {
@@ -33,6 +41,7 @@ impl Config {
             rules: 1,
             seed: None,
             opening: None,
+            protocol: None,
         }
     }
 }
@@ -42,6 +51,7 @@ pub enum Error {
     Players,
     Group,
     Rules,
+    Protocol,
     Opening,
     Seed,
     Seat,
@@ -63,18 +73,26 @@ pub struct Game {
     policies: Policies,
     ballots: Vec<Option<Ballot>>,
     special_election_caller: Option<Seat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comm: Option<CommunicationState>,
 }
 
 pub fn new_game(config: Config) -> Result<Game, Error> {
     if !(5..=10).contains(&config.players) {
         return Err(Error::Players);
     }
-    if config.group != Group::A {
-        return Err(Error::Group);
-    }
     if config.rules != 1 {
         return Err(Error::Rules);
     }
+    let comm = match (config.group, config.protocol) {
+        (Group::A, None) => None,
+        (Group::A, Some(_)) => return Err(Error::Protocol),
+        (Group::B, proto) => {
+            let protocol = proto.unwrap_or_else(Protocol::standard);
+            protocol.validate()?;
+            Some(CommunicationState::new(protocol))
+        }
+    };
     if config
         .opening
         .as_ref()
@@ -86,6 +104,9 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
     let opening = config
         .opening
         .unwrap_or_else(|| Opening::random(config.players, seed));
+    let discussion = comm
+        .as_ref()
+        .map(|state| DiscussionState::initial(&state.protocol));
     let public = PublicState {
         players: config.players,
         executed: Vec::new(),
@@ -96,6 +117,7 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         fascist: 0,
         tracker: 0,
         last_government: None,
+        discussion,
     };
     Ok(Game {
         actions: vec![],
@@ -110,6 +132,7 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         special_election_caller: None,
         ballots: vec![None; config.players as usize],
         history: vec![vec![]; config.players as usize],
+        comm,
     })
 }
 
@@ -177,6 +200,8 @@ pub struct PublicState {
     pub executed: Vec<Seat>,
     pub players: u8,
     pub president: Seat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discussion: Option<DiscussionState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +212,8 @@ pub struct Observation {
     pub public: PublicState,
     pub known_roles: Vec<Option<Role>>,
     pub legal_actions: Vec<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_options: Option<SpeechOptions>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +228,9 @@ pub enum Action {
     RequestVeto,
     AcceptVeto,
     RejectVeto,
+    ChooseDirection(Direction),
+    Wait,
+    Speak(Speech),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +282,17 @@ pub enum Event {
         votes: Vec<(Seat, Ballot)>,
         elected: bool,
     },
+    DirectionChosen {
+        direction: Direction,
+        president: Seat,
+        election: u32,
+    },
+    Spoken {
+        public_id: u64,
+        seat: Seat,
+        election: u32,
+        speech: Speech,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +336,7 @@ impl Game {
         group: Group,
         seed: u64,
         opening: Opening,
+        protocol: Option<Protocol>,
     ) -> Result<Self, Error> {
         let players = u8::try_from(opening.roles.len()).map_err(|_| Error::Players)?;
         new_game(Config {
@@ -303,6 +345,7 @@ impl Game {
             group,
             seed: Some(seed),
             opening: Some(opening),
+            protocol,
         })
     }
 
@@ -352,6 +395,7 @@ impl Game {
             hand: self.hand(seat).to_vec(),
             history: self.history[me].clone(),
             legal_actions: self.legal_actions(seat)?,
+            speech_options: self.speech_options(seat),
         })
     }
 
@@ -365,11 +409,7 @@ impl Game {
         let is_president = seat == self.public.president;
         let actions = match self.public.phase {
             Phase::Terminal => vec![],
-            Phase::Nomination if is_president => self
-                .living_others(seat)
-                .filter(|&target| !self.public.term_limited(target))
-                .map(Action::Nominate)
-                .collect(),
+            Phase::Nomination => self.nomination_legal_actions(seat, is_president),
             Phase::Voting(_) if self.ballots[seat.0 as usize].is_none() => {
                 vec![Action::Vote(Ballot::Yes), Action::Vote(Ballot::No)]
             }
@@ -427,7 +467,7 @@ impl Game {
         action: Action,
         shuffles: &mut ShuffleSource<'_>,
     ) -> Result<Observation, Error> {
-        if !self.legal_actions(seat)?.contains(&action) {
+        if !self.is_legal_action(seat, action)? {
             return Err(Error::IllegalAction);
         }
         match action {
@@ -435,8 +475,12 @@ impl Game {
             Action::SpecialElection(target) => self.special_election(seat, target),
             Action::Peek => self.peek(),
             Action::Investigate(target) => self.investigate(target),
+            Action::ChooseDirection(direction) => self.choose_direction(seat, direction),
+            Action::Wait => self.wait_round(),
+            Action::Speak(speech) => self.speak(seat, speech),
             Action::Nominate(chancellor) => {
                 self.public.phase = Phase::Voting(chancellor);
+                self.clear_discussion_turn();
                 self.announce(Event::Nominated(Government {
                     president: seat,
                     chancellor,
@@ -475,6 +519,9 @@ impl Game {
     }
 
     pub(crate) fn announce(&mut self, event: Event) {
+        if let Some(d) = &mut self.public.discussion {
+            d.public_id += 1;
+        }
         for history in &mut self.history {
             history.push(event.clone());
         }

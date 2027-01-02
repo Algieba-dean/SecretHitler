@@ -38,6 +38,7 @@ impl Game {
         self.special_election_caller = Some(seat);
         self.public.president = target;
         self.public.phase = Phase::Nomination;
+        self.enter_nomination_window();
     }
 
     pub(crate) fn execute(&mut self, target: Seat) {

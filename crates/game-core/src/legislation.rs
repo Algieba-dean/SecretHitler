@@ -92,6 +92,7 @@ impl Game {
         let outcome = Outcome { winner, reason };
         self.public.outcome = Some(outcome);
         self.public.phase = Phase::Terminal;
+        self.clear_discussion_turn();
         self.announce(Event::Ended(outcome));
     }
 
