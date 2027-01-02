@@ -60,6 +60,7 @@ _ALLOWED_DECK_ESTIMATE_KEYS: Final[frozenset[str]] = frozenset(
     {
         "protocol.enabled_categories.deck_estimate",
         "snapshot.protocol.enabled_categories.deck_estimate",
+        "snapshot.game.comm.protocol.enabled_categories.deck_estimate",
     }
 )
 

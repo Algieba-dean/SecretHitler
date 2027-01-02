@@ -55,12 +55,15 @@ powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -VerboseOutput
 
 - [Python 对局接口、重放与批量模拟](python-api.md)：逐步操作、快照分叉、JSONL 重放、随机单局与批量运行示例
 - [阶段一正确性验收报告（A 组）](acceptance-report.md)：5–10 人规则覆盖矩阵、信息隔离与跨接口一致性
-- [Windows Release 性能基线报告](performance-baseline.md)：Criterion 与工作集内存实测结果及复跑命令
+- [阶段一 Windows Release 性能基线报告](performance-baseline.md)：A 组 Criterion 与工作集内存实测结果及复跑命令
+- [阶段二正确性验收报告（A/B 跨组）](phase2-acceptance-report.md)：5–10 人 A/B 跨组规则矩阵、隐私与 `public_id` 零泄漏、10 类消融、v1 兼容、旁路判断隔离与离线指标验收
+- [阶段二 Windows Release 性能基线报告](phase2-performance-baseline.md)：A 组回归及 B 组紧凑/标准配置实测结果与复跑命令
 - [代码审查标准](../CODING_STANDARDS.md)：供 `code-review` 使用的设计与边界判断标准
 
 ```powershell
 # 可运行演示与 Release 性能基线（Criterion 过程日志默认写入 target/criterion/bench.log）
 uv run --locked python examples/batch.py
+uv run --locked python examples/group_b_demo.py
 uv run --locked python examples/replay.py play target/game.jsonl --players 7 --seed 7 --policy-seed 19
 powershell -ExecutionPolicy Bypass -File scripts/baseline.ps1
 ```
