@@ -206,3 +206,13 @@ replay = load_record(batch["records"][row["record_ref"]])
 默认 `mode="summary"` 只生成正常对局摘要，`record_ref` 为空。`"full"` 另将完整 JSON Lines 放入本批次内存表 `records`，仅完整记录可重放。大量对局建议分批取回，避免完整记录占用过多内存。
 
 格式错误会拒绝整批输入。规则拒绝的配置按任务保留在 `anomalies`，含原始配置与 `actual` 错误名。超过行动预算或没有合法行动的对局同样单列，两种模式都保留两个种子和可重放的 `record` 前缀。调用者负责保存这些私有数据。运行 `uv run --locked python examples/batch.py --max-steps 2` 可演示异常留存，示例写入独立的 `target/batch-*.json` 后以状态 1 退出。
+
+### A 组回归矩阵与 Release 性能基线
+
+- [阶段一正确性验收报告](acceptance-report.md)：5–10 人 A 组覆盖矩阵、信息隔离与跨接口一致性结果（B 组留待 #17）。
+- [Windows Release 性能基线报告](performance-baseline.md)：Criterion 与工作集内存实测结果及硬件/配置说明。
+
+```powershell
+uv run --locked pytest tests/python/test_matrix.py
+powershell -ExecutionPolicy Bypass -File .\scripts\baseline.ps1
+```
