@@ -172,3 +172,37 @@ uv run --locked pytest tests/python/test_random.py
 ```
 
 首条命令复用手写合法脚本验证五蓝、六红、希特勒当选与被处决。第二条默认用 proptest 生成 16 对种子，每对覆盖 5–10 人，按记录逐步核对法案、身份、出局和阶段约束。审计断言失败时在 `target/random-failure.json` 写入复现前缀与差异，缩减期间更新文件。该文件含私有数据。最后一条验证写入进程退出后恢复异常并用同一组种子跑完全局。B 组未实现。
+
+### 从 Python 批量运行 A 组对局
+
+重建 Python 扩展后运行以下命令。示例用三个 Rust 线程分别推进 5–10 人各一局，打印行动数、胜方与原因，再重放七人局。
+
+```powershell
+uv run --locked python examples/batch.py
+cargo test --locked -p game-sim --test batch
+uv run --locked pytest tests/python/test_batch.py
+```
+
+同一人数可直接指定局数，任务标识从字符串 `"0"` 开始。也可按字符串标识提交任务字典，每项接受与 `run_random` 相同的参数。两种形式互斥。
+
+```python
+from game_python import run_batch, load_record
+
+stats = run_batch(players=7, games=100, workers=4)
+print(len(stats["results"]), len(stats["anomalies"]))
+
+tasks = {
+    "first": {"players": 7, "seed": 31, "policy_seed": 17},
+    "second": {"players": 10, "seed": 32, "policy_seed": 18},
+}
+batch = run_batch(tasks, workers=2, mode="full")
+row = batch["results"]["first"]
+print(row["summary"]["outcome"], row["summary"]["length"])
+replay = load_record(batch["records"][row["record_ref"]])
+```
+
+`workers` 默认 1，须为正整数。绑定释放 GIL，Rust 的 `game_sim::run_batch` 按提交顺序轮转分派任务，最多每局一个线程。每局独立调用 `run_random`。结果按任务标识查找，忽略返回顺序。每个正常结果保留实际环境种子 `seed` 和策略起点 `policy_seed`。需要复跑时一并保留原配置。
+
+默认 `mode="summary"` 只生成正常对局摘要，`record_ref` 为空。`"full"` 另将完整 JSON Lines 放入本批次内存表 `records`，仅完整记录可重放。大量对局建议分批取回，避免完整记录占用过多内存。
+
+格式错误会拒绝整批输入。规则拒绝的配置按任务保留在 `anomalies`，含原始配置与 `actual` 错误名。超过行动预算或没有合法行动的对局同样单列，两种模式都保留两个种子和可重放的 `record` 前缀。调用者负责保存这些私有数据。运行 `uv run --locked python examples/batch.py --max-steps 2` 可演示异常留存，示例写入独立的 `target/batch-*.json` 后以状态 1 退出。

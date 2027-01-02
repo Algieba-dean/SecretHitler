@@ -229,12 +229,79 @@ impl Replay {
 
 #[pymodule]
 fn game_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(run_batch, module)?)?;
     module.add_class::<Replay>()?;
     module.add_function(wrap_pyfunction!(run_random, module)?)?;
     module.add_function(wrap_pyfunction!(load_record, module)?)?;
     module.add_class::<Controller>()?;
     module.add_function(wrap_pyfunction!(restore, module)?)?;
     module.add_function(wrap_pyfunction!(new_game, module)?)
+}
+
+fn batch_task(id: String, raw: &Bound<'_, PyAny>) -> PyResult<game_sim::Task> {
+    let options = raw.cast_exact::<PyDict>().map_err(|_| invalid())?.copy()?;
+    let players = options.get_item("players")?.ok_or_else(invalid)?;
+    options.del_item("players")?;
+    let policy = options.get_item("policy_seed")?;
+    let steps = options.get_item("max_steps")?;
+    if policy.is_some() {
+        options.del_item("policy_seed")?;
+    }
+    if steps.is_some() {
+        options.del_item("max_steps")?;
+    }
+    Ok(game_sim::Task {
+        id,
+        config: configuration(&players, Some(&options))?,
+        policy_seed: policy.as_ref().map(input).transpose()?.flatten(),
+        max_steps: steps
+            .as_ref()
+            .map(input)
+            .transpose()?
+            .flatten()
+            .unwrap_or(game_sim::DEFAULT_MAX_STEPS),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature=(tasks=None, *, players=None, games=None, workers=None, mode="summary"))]
+fn run_batch(
+    py: Python<'_>,
+    tasks: Option<&Bound<'_, PyDict>>,
+    players: Option<&Bound<'_, PyAny>>,
+    games: Option<&Bound<'_, PyAny>>,
+    workers: Option<&Bound<'_, PyAny>>,
+    mode: &str,
+) -> PyResult<Py<PyAny>> {
+    let jobs = match (tasks, players, games) {
+        (Some(tasks), None, None) => tasks
+            .iter()
+            .map(|(id, raw)| batch_task(input(&id)?, &raw))
+            .collect::<PyResult<Vec<_>>>()?,
+        (None, Some(players), Some(games)) => {
+            let count: u32 = input(games)?;
+            let players = input(players)?;
+            (0..count)
+                .map(|id| game_sim::Task {
+                    id: id.to_string(),
+                    config: Config::new(players),
+                    policy_seed: None,
+                    max_steps: game_sim::DEFAULT_MAX_STEPS,
+                })
+                .collect()
+        }
+        _ => return Err(invalid()),
+    };
+    let workers = workers.map(input).transpose()?.unwrap_or(1);
+    let mode = match mode {
+        "summary" => game_sim::RecordMode::Summary,
+        "full" => game_sim::RecordMode::Full,
+        _ => return Err(invalid()),
+    };
+    let batch = py
+        .detach(move || game_sim::run_batch(jobs, workers, mode))
+        .map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
+    output(py, batch)
 }
 
 #[pyfunction]

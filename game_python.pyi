@@ -1,4 +1,16 @@
-from typing import Any
+from typing import Any, overload
+
+@overload
+def run_batch(
+    tasks: dict[str, dict[str, Any]],
+    *,
+    workers: int = ...,
+    mode: str = ...,
+) -> dict[str, Any]: ...
+@overload
+def run_batch(
+    *, players: int, games: int, workers: int = ..., mode: str = ...
+) -> dict[str, Any]: ...
 
 class Replay:
     def position(self) -> int: ...

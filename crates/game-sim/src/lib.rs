@@ -1,3 +1,5 @@
+mod batch;
+pub use batch::*;
 use game_core::{Action, Config, Error, Game, Seat, new_game};
 use rand::{
     SeedableRng, TryRngCore,
