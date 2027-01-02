@@ -157,9 +157,24 @@ fn voting_window_direction_reuse_all_living_speak_and_simultaneous_reveal() {
     assert_eq!(d.public_id, id_before_votes);
 
     // Round 2 Speak: ALL living players (including already-voted 0, 1, 4) speak in SAME direction
-    // with identical speech_options
+    // with identical speech categories/targets/ranges (only public reference IDs grow as messages append)
     let round2_opts = speak_all(&mut g, &order);
-    assert_eq!(round2_opts, round1_opts);
+    for ((s1, o1), (s2, o2)) in round1_opts.iter().zip(round2_opts.iter()) {
+        assert_eq!(s1, s2);
+        let (a, b) = (o1.as_ref().unwrap(), o2.as_ref().unwrap());
+        assert_eq!(a.silence, b.silence);
+        assert_eq!(a.refuse, b.refuse);
+        assert_eq!(a.in_claim_window, b.in_claim_window);
+        assert_eq!(a.enabled_categories, b.enabled_categories);
+        assert_eq!(a.claimable_legislations, b.claimable_legislations);
+        assert_eq!(a.claimable_powers, b.claimable_powers);
+        assert_eq!(a.deck_estimate_range, b.deck_estimate_range);
+        assert_eq!(a.trust_range, b.trust_range);
+        assert_eq!(a.living_targets, b.living_targets);
+        assert_eq!(a.all_targets, b.all_targets);
+        assert!(b.referenceable_public_id_max > a.referenceable_public_id_max);
+        assert!(b.reply_to_ids.len() > a.reply_to_ids.len());
+    }
 
     // Round 2 is final round (2 == 2): Wait is removed for unvoted; already-voted get []
     for voted in [Seat(0), Seat(1), Seat(4)] {
@@ -465,8 +480,20 @@ fn voting_zero_leakage_paired_hidden_state() {
         gx.step(seat, Action::Speak(silence())).unwrap();
         gy.step(seat, Action::Speak(silence())).unwrap();
     }
-    assert!(opts_x_voted.is_some());
-    assert_eq!(opts_x_voted, opts_x_unvoted);
+    let (v, u) = (
+        opts_x_voted.as_ref().unwrap(),
+        opts_x_unvoted.as_ref().unwrap(),
+    );
+    assert_eq!(v.silence, u.silence);
+    assert_eq!(v.refuse, u.refuse);
+    assert_eq!(v.in_claim_window, u.in_claim_window);
+    assert_eq!(v.enabled_categories, u.enabled_categories);
+    assert_eq!(v.claimable_legislations, u.claimable_legislations);
+    assert_eq!(v.claimable_powers, u.claimable_powers);
+    assert_eq!(v.deck_estimate_range, u.deck_estimate_range);
+    assert_eq!(v.trust_range, u.trust_range);
+    assert_eq!(v.living_targets, u.living_targets);
+    assert_eq!(v.all_targets, u.all_targets);
 
     // Round 2 ActOrWait: duplicate vote by Seat(0) rejected identically with zero side effects
     let obs_x_before = gx.observe(observer).unwrap();

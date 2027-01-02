@@ -202,8 +202,30 @@ fn speak_round(game: &mut Game, expected_order: &[Seat], speech: Speech) {
                 assert!(opts.refuse);
                 assert!(!opts.in_claim_window);
                 assert_eq!(opts.deck_estimate_range, (0, 6));
-                assert!(opts.reply_to_ids.is_empty());
-                assert!(opts.supersedes_ids.is_empty());
+                assert_eq!(opts.trust_range, (-100, 100));
+                assert_eq!(opts.referenceable_public_id_max, prev_id);
+                let expected_reply_ids: Vec<u64> = obs
+                    .history
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Spoken { public_id, .. } => Some(*public_id),
+                        _ => None,
+                    })
+                    .collect();
+                let expected_own_ids: Vec<u64> = obs
+                    .history
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Spoken {
+                            public_id,
+                            seat: sender,
+                            ..
+                        } if *sender == seat => Some(*public_id),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(opts.reply_to_ids, expected_reply_ids);
+                assert_eq!(opts.supersedes_ids, expected_own_ids);
             } else {
                 assert_eq!(obs.speech_options, None);
                 assert_eq!(
@@ -212,12 +234,12 @@ fn speak_round(game: &mut Game, expected_order: &[Seat], speech: Speech) {
                 );
             }
         }
-        // Reject non-None references during #45
+        // Reject future unpublished references
         assert_eq!(
             game.step(
                 seat,
                 Action::Speak(Speech {
-                    reply_to: Some(prev_id),
+                    reply_to: Some(prev_id + 1),
                     ..speech
                 }),
             ),
@@ -227,7 +249,7 @@ fn speak_round(game: &mut Game, expected_order: &[Seat], speech: Speech) {
             game.step(
                 seat,
                 Action::Speak(Speech {
-                    supersedes: Some(prev_id),
+                    supersedes: Some(prev_id + 1),
                     ..speech
                 }),
             ),
