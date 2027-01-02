@@ -97,3 +97,37 @@ assert game.position() == 1
 Rust 对应 `game.snapshot()`、`Game::restore(&checkpoint)`、`game.fork()` 和 `game.position()`。内存快照直接复制完整状态。外部 JSON 快照和 Python 字典按快照版本 1、规则版本 1 和 A 组校验，使用实际开局、行动和洗牌结果重新核对完整状态。后续洗牌由种子和已洗牌次数决定。缺失或不一致的记录会被拒绝。校验不证明数据来源，保管快照时须保护全部私有信息。
 
 用 `cargo test --locked -p game-core --test legislation snapshot` 复验未揭选票、手牌、洗牌和损坏输入。重建扩展后用 `uv run --locked pytest -k snapshot` 验证 Python 接口。
+
+### 保存和重放本地完整记录
+
+可信控制器按需调用 `game.record()` 生成 UTF-8 JSON Lines 文本。写入时保留原始行内容，支持 LF 和 CRLF。完整记录含私有数据，不能提供给策略。只需统计时用 `game.summary()`，其中 `kind="summary"`、`replayable=false`，含行动数 `length` 和结果 `outcome`。
+
+```python
+from pathlib import Path
+from game_python import new_game
+
+game = new_game(5)
+p = game.opening()["president"]
+game.step(p, game.legal_actions(p)[0])
+game.step(0, {"Vote": "Yes"})
+Path("game.jsonl").write_text(game.record(), encoding="utf-8")
+```
+
+可在另一个进程里打开该文件。位置 0 是开局，位置 i 包括第 i 个已接受行动原子地产生的全部事件。改变第 i 个行动从位置 i − 1 开始。
+
+```python
+from pathlib import Path
+from game_python import load_record
+
+replay = load_record(Path("game.jsonl").read_text(encoding="utf-8"))
+branch = replay.at(1)
+branch.step(0, {"Vote": "No"})
+assert replay.at(2).observe(0)["history"][-1] == {"Voted": "Yes"}
+assert replay.from_start(2).observe(0) == replay.at(2).observe(0)
+```
+
+Rust 用 `Game::record()`、`Game::summary()` 和 `Replay::load(&text)`。两端均用 `position()` 读取末尾位置，`at(i)` 返回独立控制器，从最近的已验证快照最多再推进 31 步，`from_start(i)` 从开局重放。生成和加载各自从实际开局走一遍，关闭记录时无周期快照开销。
+
+格式版本 1 的首行保存规则、组别、种子、实际身份、首任总统、牌序和行动数。后续行按行动位置保存座位、行动、各座位新增事件、实际洗牌结果、终局结果，每 32 步附完整快照。载入时逐行重建并比较规范编码和 CRC32，缺失洗牌不会回退到种子。请勿重新排版或改变字段顺序。校验可发现意外损坏，无法认证来源。位置错误通过 Rust `ReplayError.position` 或 Python `ValueError` 报告，首行为位置 0。
+
+运行 `cargo test --locked -p game-core --test legislation record`。按上文重建绑定后运行 `uv run --locked pytest tests/python/test_record.py`，验证写入进程退出后的两种重放方式及独立分支。

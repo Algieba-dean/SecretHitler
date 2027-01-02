@@ -341,3 +341,109 @@ fn snapshot_rejects_an_unrecorded_recycle_even_with_matching_card_counts() {
     }
     assert!(serde_json::from_value::<Snapshot>(bad).is_err());
 }
+
+#[test]
+fn record_contains_only_accepted_actions_with_seat_specific_events() {
+    let mut game = new_game(setup(5)).unwrap();
+    game.step(Seat(4), Action::Nominate(Seat(1))).unwrap();
+    game.step(Seat(2), Action::Vote(Yes)).unwrap();
+    assert_eq!(
+        game.step(Seat(2), Action::Vote(Yes)),
+        Err(Error::IllegalAction)
+    );
+    let wire = game.record().unwrap();
+    let rows: Vec<serde_json::Value> = wire
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["kind"], "full");
+    assert_eq!(rows[0]["version"], 1);
+    assert_eq!(rows[0]["rules"], 1);
+    assert_eq!(rows[0]["group"], "A");
+    assert_eq!(rows[0]["seed"], 7);
+    assert_eq!(rows[0]["opening"]["president"], 4);
+    assert_eq!(rows[2]["position"], 2);
+    assert_eq!(rows[2]["seat"], 2);
+    assert_eq!(rows[2]["action"], serde_json::json!({"Vote":"Yes"}));
+    assert_eq!(
+        rows[2]["events"],
+        serde_json::json!([[],[],[{"Voted":"Yes"}],[],[]])
+    );
+}
+
+#[test]
+fn record_seeks_to_private_hands_and_actual_shuffle() {
+    let mut game = fifth_hand(5, false);
+    let order = vec![L, F, L, F, F, F, F, F, F, F, F, F];
+    game.step_with_shuffle(Seat(0), Discard(F), order.clone())
+        .unwrap();
+    election(&mut game, 4, 1, Yes);
+    game.step(Seat(4), Discard(F)).unwrap();
+    game.step(Seat(1), Discard(L)).unwrap();
+    let text = game.record().unwrap();
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(text.lines().nth(32).unwrap()).unwrap();
+    assert_eq!(checkpoint["snapshot"]["position"], 32);
+    let replay = Replay::load(&text).unwrap();
+    assert_eq!(replay.position(), 48);
+    for position in 0..=48 {
+        let a = replay.at(position).unwrap();
+        let b = replay.from_start(position).unwrap();
+        assert_eq!(a.position(), position);
+        for seat in (0..5).map(Seat) {
+            assert_eq!(a.observe(seat), b.observe(seat));
+            assert_eq!(a.legal_actions(seat), b.legal_actions(seat));
+        }
+        assert_eq!(a.outcome().is_some(), position == 48);
+        match position {
+            39 => assert_eq!(a.observe(Seat(0)).unwrap().hand, [F, F]),
+            40 => assert_eq!(a.policies().draw, order),
+            46 => assert_eq!(a.observe(Seat(4)).unwrap().hand, [L, F, L]),
+            48 => assert_eq!(a.outcome().unwrap().reason, Reason::FiveLiberal),
+            _ => (),
+        }
+    }
+    assert_eq!(replay.at(49).unwrap_err().position, 49);
+}
+
+#[test]
+fn record_reports_first_corrupt_position_even_when_the_shuffle_remains_legal() {
+    let mut game = fifth_hand(5, false);
+    let order = vec![L, F, L, F, F, F, F, F, F, F, F, F];
+    game.step_with_shuffle(Seat(0), Discard(F), order).unwrap();
+    let text = game.record().unwrap();
+    for (position, field, value) in [
+        (2, "events", serde_json::json!([])),
+        (0, "version", 2.into()),
+        (0, "seed", 8.into()),
+        (
+            8,
+            "outcome",
+            serde_json::json!({"winner":"Fascist","reason":"SixFascist"}),
+        ),
+        (10, "seat", 4.into()),
+        (32, "snapshot", serde_json::Value::Null),
+        (40, "shuffle", serde_json::Value::Null),
+        (
+            40,
+            "shuffle",
+            serde_json::json!([F, L, L, F, F, F, F, F, F, F, F, F]),
+        ),
+    ] {
+        let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        let mut row: serde_json::Value = serde_json::from_str(&lines[position]).unwrap();
+        row[field] = value;
+        lines[position] = row.to_string();
+        let bad = lines.join("\n");
+        assert_eq!(
+            Replay::load(&bad).err().unwrap().position,
+            position,
+            "{field}"
+        );
+    }
+    for end in [0, 1, 39, 40] {
+        let cut = text.lines().take(end).collect::<Vec<_>>().join("\n");
+        assert_eq!(Replay::load(&cut).err().unwrap().position, end);
+    }
+}

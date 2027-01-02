@@ -106,6 +106,14 @@ fn restore(snapshot: &Bound<'_, PyAny>) -> PyResult<Controller> {
 
 #[pymethods]
 impl Controller {
+    fn summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        output(py, self.0.summary())
+    }
+
+    fn record(&self) -> PyResult<String> {
+        self.0.record().map_err(replay_error)
+    }
+
     fn snapshot(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         output(py, self.0.snapshot())
     }
@@ -178,8 +186,43 @@ impl Controller {
     }
 }
 
+fn replay_error(e: game_core::ReplayError) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+#[pyclass(module = "game_python", frozen)]
+struct Replay(game_core::Replay);
+
+#[pyfunction]
+fn load_record(text: &str) -> PyResult<Replay> {
+    game_core::Replay::load(text)
+        .map(Replay)
+        .map_err(replay_error)
+}
+
+#[pymethods]
+impl Replay {
+    fn position(&self) -> usize {
+        self.0.position()
+    }
+    fn at(&self, position: &Bound<'_, PyAny>) -> PyResult<Controller> {
+        self.0
+            .at(input(position)?)
+            .map(Controller)
+            .map_err(replay_error)
+    }
+    fn from_start(&self, position: &Bound<'_, PyAny>) -> PyResult<Controller> {
+        self.0
+            .from_start(input(position)?)
+            .map(Controller)
+            .map_err(replay_error)
+    }
+}
+
 #[pymodule]
 fn game_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Replay>()?;
+    module.add_function(wrap_pyfunction!(load_record, module)?)?;
     module.add_class::<Controller>()?;
     module.add_function(wrap_pyfunction!(restore, module)?)?;
     module.add_function(wrap_pyfunction!(new_game, module)?)
