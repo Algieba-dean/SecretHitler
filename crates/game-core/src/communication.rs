@@ -1,4 +1,4 @@
-use crate::{Action, Error, Event, Game, Phase, Seat};
+use crate::{Action, Ballot, Error, Event, Game, Phase, Seat, legislation::ShuffleSource};
 use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -165,17 +165,25 @@ pub struct SpeechOptions {
     pub supersedes_ids: Vec<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RoundVoteDecision {
+    Vote(Ballot),
+    Wait,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CommunicationState {
     pub(crate) protocol: Protocol,
     pub(crate) queue: Vec<Seat>,
+    pub(crate) round_vote_decisions: Vec<Option<RoundVoteDecision>>,
 }
 
 impl CommunicationState {
-    pub(crate) fn new(protocol: Protocol) -> Self {
+    pub(crate) fn new(protocol: Protocol, players: u8) -> Self {
         Self {
             protocol,
             queue: Vec::new(),
+            round_vote_decisions: vec![None; players as usize],
         }
     }
 }
@@ -230,6 +238,71 @@ impl Game {
                 actions
             }
             DiscussionSubphase::Claim => vec![],
+        }
+    }
+
+    pub(crate) fn voting_legal_actions(&self, seat: Seat, is_president: bool) -> Vec<Action> {
+        let already_voted = self.ballots[seat.0 as usize].is_some();
+        let (Some(comm), Some(d)) = (&self.comm, &self.public.discussion) else {
+            return if already_voted {
+                vec![]
+            } else {
+                vec![Action::Vote(Ballot::Yes), Action::Vote(Ballot::No)]
+            };
+        };
+        match d.subphase {
+            DiscussionSubphase::ChooseDirection if is_president => vec![
+                Action::ChooseDirection(Direction::Clockwise),
+                Action::ChooseDirection(Direction::CounterClockwise),
+            ],
+            DiscussionSubphase::ActOrWait
+                if !already_voted && comm.round_vote_decisions[seat.0 as usize].is_none() =>
+            {
+                let mut actions = vec![Action::Vote(Ballot::Yes), Action::Vote(Ballot::No)];
+                if d.round < d.max_rounds {
+                    actions.push(Action::Wait);
+                }
+                actions
+            }
+            DiscussionSubphase::ChooseDirection
+            | DiscussionSubphase::Speak
+            | DiscussionSubphase::ActOrWait
+            | DiscussionSubphase::Claim => vec![],
+        }
+    }
+
+    pub(crate) fn submit_voting_decision(
+        &mut self,
+        seat: Seat,
+        decision: RoundVoteDecision,
+        shuffles: &mut ShuffleSource<'_>,
+    ) -> Result<(), Error> {
+        if let RoundVoteDecision::Vote(ballot) = decision {
+            self.history[seat.0 as usize].push(Event::Voted(ballot));
+        }
+        let all_submitted = {
+            let comm = self.comm.as_mut().expect("group B communication");
+            comm.round_vote_decisions[seat.0 as usize] = Some(decision);
+            (0..self.public.players).all(|i| {
+                self.public.executed.contains(&Seat(i))
+                    || self.ballots[i as usize].is_some()
+                    || comm.round_vote_decisions[i as usize].is_some()
+            })
+        };
+        if !all_submitted {
+            return Ok(());
+        }
+        let comm = self.comm.as_mut().expect("group B communication");
+        for (i, slot) in comm.round_vote_decisions.iter_mut().enumerate() {
+            if let Some(RoundVoteDecision::Vote(ballot)) = slot.take() {
+                self.ballots[i] = Some(ballot);
+            }
+        }
+        if self.ballots.iter().flatten().count() == self.public.living_count() {
+            self.reveal(shuffles)
+        } else {
+            self.wait_round();
+            Ok(())
         }
     }
 
@@ -347,12 +420,37 @@ impl Game {
             d.speaker = None;
             d.claim_role = None;
             comm.queue.clear();
+            comm.round_vote_decisions.fill(None);
+        }
+    }
+
+    pub(crate) fn enter_voting_window(&mut self) {
+        if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
+            d.subphase = DiscussionSubphase::ChooseDirection;
+            d.round = 1;
+            d.max_rounds = comm.protocol.voting_rounds;
+            d.direction = None;
+            d.speaker = None;
+            d.claim_role = None;
+            comm.queue.clear();
+            comm.round_vote_decisions.fill(None);
+        }
+    }
+
+    pub(crate) fn clear_voting_turn(&mut self) {
+        if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
+            comm.queue.clear();
+            comm.round_vote_decisions.fill(None);
+            d.speaker = None;
+            d.claim_role = None;
+            d.legislation_id += 1;
         }
     }
 
     pub(crate) fn clear_discussion_turn(&mut self) {
         if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
             comm.queue.clear();
+            comm.round_vote_decisions.fill(None);
             d.direction = None;
             d.speaker = None;
             d.claim_role = None;
