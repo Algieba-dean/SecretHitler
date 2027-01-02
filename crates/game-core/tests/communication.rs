@@ -197,15 +197,13 @@ fn speak_round(game: &mut Game, expected_order: &[Seat], speech: Speech) {
             let obs = game.observe(other).unwrap();
             assert!(obs.legal_actions.is_empty());
             if other == seat {
-                assert_eq!(
-                    obs.speech_options,
-                    Some(SpeechOptions {
-                        silence: true,
-                        refuse: true,
-                        reply_to_ids: vec![],
-                        supersedes_ids: vec![],
-                    })
-                );
+                let opts = obs.speech_options.expect("speaker has speech_options");
+                assert!(opts.silence);
+                assert!(opts.refuse);
+                assert!(!opts.in_claim_window);
+                assert_eq!(opts.deck_estimate_range, (0, 6));
+                assert!(opts.reply_to_ids.is_empty());
+                assert!(opts.supersedes_ids.is_empty());
             } else {
                 assert_eq!(obs.speech_options, None);
                 assert_eq!(
