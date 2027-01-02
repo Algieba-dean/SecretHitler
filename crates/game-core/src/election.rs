@@ -33,6 +33,9 @@ impl Game {
                 self.announce(Event::NotHitler(chancellor));
             }
             self.public.phase = Phase::PresidentDiscard;
+            if let Some(d) = &mut self.public.discussion {
+                d.legislation_id += 1;
+            }
             self.policies.hand = self.policies.draw.drain(..3).collect();
             self.history[self.public.president.0 as usize]
                 .push(Event::Hand(self.policies.hand.clone()));
@@ -77,6 +80,7 @@ impl Game {
         }
         self.public.president = next;
         self.public.phase = Phase::Nomination;
+        self.enter_nomination_window();
     }
 }
 

@@ -32,7 +32,11 @@ fn py_to_json(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
         return Ok(Value::Bool(b.is_true()));
     }
     if let Ok(n) = value.cast_exact::<PyInt>() {
-        return n.extract::<u64>().map(Value::from).map_err(|_| invalid());
+        return n
+            .extract::<u64>()
+            .map(Value::from)
+            .or_else(|_| n.extract::<i64>().map(Value::from))
+            .map_err(|_| invalid());
     }
     if let Ok(s) = value.cast_exact::<PyString>() {
         return s
@@ -81,6 +85,10 @@ fn config_from_fields(players: u8, fields: serde_json::Map<String, Value>) -> Py
     for (key, value) in fields {
         if key == "players" {
             return Err(invalid());
+        }
+        // Group A Config omits protocol when None; strip explicit null so decode round-trips.
+        if key == "protocol" && value.is_null() {
+            continue;
         }
         config[key] = value;
     }

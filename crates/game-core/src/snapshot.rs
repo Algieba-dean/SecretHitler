@@ -70,14 +70,23 @@ impl<'de> Deserialize<'de> for Snapshot {
         let wire = Value::deserialize(deserializer)?;
         let inputs = SnapshotEnvelope::deserialize(&wire).map_err(D::Error::custom)?;
         let prefix = inputs.game;
-        if inputs.version != VERSION || inputs.position != prefix.actions.len() {
+        if inputs.version != VERSION
+            || inputs.group != Group::A
+            || inputs.position != prefix.actions.len()
+        {
             return Err(D::Error::custom(format!(
                 "snapshot position {}: incompatible snapshot version or position",
                 inputs.position
             )));
         }
-        let mut game = Game::from_opening(inputs.rules, inputs.group, prefix.seed, prefix.opening)
-            .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
+        let mut game = Game::from_opening(
+            inputs.rules,
+            inputs.group,
+            prefix.seed,
+            prefix.opening,
+            None,
+        )
+        .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
         let mut orders = prefix.shuffles.into_iter();
         for (idx, (seat, action)) in prefix.actions.into_iter().enumerate() {
             let pos = idx + 1;
