@@ -59,3 +59,41 @@ def test_private_peek_matches_following_draw(n: int):
     for i in range(n):
         game.step(i, {"Vote": "Yes"})
     assert game.observe(2)["hand"] == expected
+
+
+@pytest.mark.parametrize("n", range(7, 11))
+def test_special_election_allows_previous_chancellor_as_president(n: int):
+    fascists = 2 if n <= 8 else 3
+    game = new_game(
+        n,
+        seed=7,
+        opening={
+            "roles": ["Hitler"]
+            + ["Fascist"] * fascists
+            + ["Liberal"] * (n - 1 - fascists),
+            "president": n - 1,
+            "deck": ["Fascist"] * 11 + ["Liberal"] * 6,
+        },
+    )
+    enact_red(game, n, n - 1, 1)
+    if n >= 9:
+        game.step(n - 1, {"Investigate": 2})
+    enact_red(game, n, 0, 2)
+    game.step(0, {"Investigate": 4})
+    enact_red(game, n, 1, 3)
+    assert game.legal_actions(1) == [{"SpecialElection": s} for s in range(n) if s != 1]
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        game.step(1, {"SpecialElection": 1})
+    game.step(1, {"SpecialElection": 3})
+    for s in range(n):
+        view = game.observe(s)
+        assert view["public"]["president"] == 3
+        assert view["history"][-1] == {
+            "SpecialElectionCalled": {"president": 1, "target": 3}
+        }
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        game.step(3, {"Nominate": 1})
+    game.step(3, {"Nominate": 4})
+    for s in range(n):
+        game.step(s, {"Vote": "No"})
+    assert game.observe(2)["public"]["president"] == 2
