@@ -215,6 +215,8 @@ impl Game {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
+    Peek,
+    Investigate(Seat),
     Nominate(Seat),
     Vote(Ballot),
     Discard(Policy),
@@ -224,6 +226,16 @@ impl Game {
     pub fn legal_actions(&self, seat: Seat) -> Result<Vec<Action>, Error> {
         if seat.0 >= self.public.players {
             return Err(Error::Seat);
+        }
+
+        if seat == self.public.president
+            && self.public.phase == Phase::Executive(Power::Investigate)
+        {
+            return Ok(self.investigation_targets());
+        }
+
+        if seat == self.public.president && self.public.phase == Phase::Executive(Power::Peek) {
+            return Ok(vec![Action::Peek]);
         }
         let hand = self.hand(seat);
         if !hand.is_empty() {
@@ -271,6 +283,9 @@ pub enum Phase {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
+    Peeked([Policy; 3]),
+    Investigated(Seat),
+    PartyRevealed(Party),
     Nominated(Government),
     Voted(Ballot),
     Hand(Vec<Policy>),
@@ -297,6 +312,8 @@ impl Game {
             return Err(Error::IllegalAction);
         }
         match action {
+            Action::Peek => self.peek(),
+            Action::Investigate(target) => self.investigate(target),
             Action::Nominate(chancellor) => {
                 self.public.phase = Phase::Voting(chancellor);
                 self.announce(Event::Nominated(Government {
@@ -352,7 +369,17 @@ impl Game {
             self.history[self.public.president.0 as usize]
                 .push(Event::Hand(self.policies.hand.clone()));
         } else {
-            self.public.tracker += 1;
+            self.advance_tracker();
+        }
+    }
+
+    fn advance_tracker(&mut self) {
+        self.public.tracker += 1;
+        if self.public.tracker == 3 {
+            self.public.last_government = None;
+            let policy = self.policies.draw.remove(0);
+            self.enact(policy, Enactment::Chaos);
+        } else {
             self.rotate();
         }
     }
@@ -400,13 +427,13 @@ impl Game {
             self.history[c.0 as usize].push(Event::Hand(cards.hand.clone()));
         } else {
             let enacted = cards.hand.pop().unwrap();
-            self.enact(enacted);
+            self.enact(enacted, Enactment::Legislature);
         }
     }
     pub fn policies(&self) -> &Policies {
         &self.policies
     }
-    fn enact(&mut self, policy: Policy) {
+    fn enact(&mut self, policy: Policy, source: Enactment) {
         self.public.tracker = 0;
         self.announce(Event::Enacted(policy));
         match policy {
@@ -420,7 +447,8 @@ impl Game {
             self.end(Party::Fascist, Reason::SixFascist);
         } else {
             self.replenish();
-            if policy == Policy::Fascist
+            if matches!(source, Enactment::Legislature)
+                && policy == Policy::Fascist
                 && let Some(power) = self.public.power()
             {
                 self.public.phase = Phase::Executive(power);
@@ -525,4 +553,11 @@ impl PublicState {
             _ => None,
         }
     }
+}
+
+mod intelligence;
+
+enum Enactment {
+    Legislature,
+    Chaos,
 }
