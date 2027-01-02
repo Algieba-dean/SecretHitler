@@ -1,16 +1,15 @@
 import pytest
+from helpers import BLUE, RED, make_roles
 
 from game_python import new_game
 
 
 @pytest.mark.parametrize("n", range(5, 11))
 def test_chaos_skips_powers_but_sixth_red_still_ends_game(n: int):
-    red, blue = "Fascist", "Liberal"
-    roles = ["Hitler"] + [red] * ((n - 3) // 2)
     opening = {
         "president": n - 1,
-        "roles": roles + [blue] * (n - len(roles)),
-        "deck": [red] * 11 + [blue] * 6,
+        "roles": make_roles(n),
+        "deck": [RED] * 11 + [BLUE] * 6,
     }
     game = new_game(n, opening=opening, seed=7)
     for i in range(18):
@@ -26,11 +25,11 @@ def test_chaos_skips_powers_but_sixth_red_still_ends_game(n: int):
             assert state["phase"] == "Nomination"
             assert state["president"] == i % n
             assert game.outcome() is None
-    outcome = {"winner": red, "reason": "SixFascist"}
+    outcome = {"winner": RED, "reason": "SixFascist"}
     assert game.outcome() == outcome
     for seat in range(n):
         assert game.observe(seat)["history"][-2:] == [
-            {"Enacted": red},
+            {"Enacted": RED},
             {"Ended": outcome},
         ]
         assert game.legal_actions(seat) == []

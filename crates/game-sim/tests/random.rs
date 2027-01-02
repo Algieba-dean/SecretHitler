@@ -32,6 +32,7 @@ fn a_limit_keeps_the_accepted_prefix_without_a_winner() {
     assert_eq!(failure.position, 35);
     assert_eq!(failure.policy_seed, 42);
     assert_eq!(failure.seed, run.game.seed());
+    assert_eq!(failure.cause, AnomalyCause::StepLimit);
     assert_eq!(failure.expected, "Terminal");
     assert!(failure.actual.starts_with("StepLimit"));
     let replay = Replay::load(&failure.record).unwrap();

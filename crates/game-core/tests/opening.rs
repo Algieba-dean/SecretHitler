@@ -16,6 +16,7 @@ fn rejects_unsupported_configurations() {
     let mut config = Config::new(5);
     config.rules = 2;
     assert!(matches!(new_game(config), Err(Error::Rules)));
+    assert_eq!(new_game(Config::new(5)), Err(Error::Seed));
 }
 
 #[test]
@@ -28,7 +29,9 @@ fn recorded_seed_reproduces_the_deal_for_each_board() {
         (9, 5, 3),
         (10, 6, 3),
     ] {
-        let game = new_game(Config::new(players)).unwrap();
+        let mut cfg = Config::new(players);
+        cfg.seed = Some(7 + u64::from(players));
+        let game = new_game(cfg).unwrap();
         let deal = game.opening();
         assert_eq!(deal.roles.len(), players as usize);
         for (role, expected) in [
@@ -70,6 +73,7 @@ fn accepts_only_legal_injected_deals() {
     let start = |opening| {
         new_game(Config {
             opening: Some(opening),
+            seed: Some(7),
             ..Config::new(7)
         })
     };
@@ -91,7 +95,9 @@ fn accepts_only_legal_injected_deals() {
 #[test]
 fn starting_knowledge_depends_on_role_and_table_size() {
     for players in 5..=10 {
-        let game = new_game(Config::new(players)).unwrap();
+        let mut cfg = Config::new(players);
+        cfg.seed = Some(100 + u64::from(players));
+        let game = new_game(cfg).unwrap();
         let deal = game.opening();
         for (i, &role) in deal.roles.iter().enumerate() {
             let seat = Seat(i as u8);
@@ -120,10 +126,14 @@ fn starting_knowledge_depends_on_role_and_table_size() {
 #[test]
 fn only_the_first_president_may_nominate_any_other_seat() {
     for players in 5..=10 {
-        let game = new_game(Config::new(players)).unwrap();
+        let mut cfg = Config::new(players);
+        cfg.seed = Some(200 + u64::from(players));
+        let game = new_game(cfg).unwrap();
         let president = game.opening().president;
         for seat in (0..players).map(Seat) {
             let actions = game.legal_actions(seat).unwrap();
+            let view = game.observe(seat).unwrap();
+            assert_eq!(view.legal_actions, actions);
             if seat == president {
                 assert_eq!(actions.len(), players as usize - 1);
                 for target in (0..players).map(Seat) {
@@ -142,6 +152,7 @@ fn hidden_swap_is_invisible_to_liberal_president_but_visible_to_fascist() {
     let start = |opening| {
         new_game(Config {
             opening: Some(opening),
+            seed: Some(7),
             ..Config::new(7)
         })
         .unwrap()

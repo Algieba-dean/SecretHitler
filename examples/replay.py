@@ -6,6 +6,8 @@ from pathlib import Path
 
 from game_python import load_record, run_random
 
+DEFAULT_MAX_STEPS = 512
+
 
 def play(args: argparse.Namespace):
     game, policy_seed, failure = run_random(
@@ -45,7 +47,7 @@ def fork(args: argparse.Namespace):
 
     # A simple deterministic policy always picks its first current legal action.
     players = checkpoint.observe(seat)["public"]["players"]
-    for _ in range(512):
+    for _ in range(DEFAULT_MAX_STEPS):
         if branch.is_terminal():
             break
         for actor in range(players):

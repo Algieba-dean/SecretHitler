@@ -340,6 +340,14 @@ fn snapshot_rejects_an_unrecorded_recycle_even_with_matching_card_counts() {
         );
     }
     assert!(serde_json::from_value::<Snapshot>(bad).is_err());
+
+    let mut extra = serde_json::to_value(game.snapshot()).unwrap();
+    extra["game"]["shuffles"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(vec![F; 12]));
+    let err = serde_json::from_value::<Snapshot>(extra).unwrap_err();
+    assert!(err.to_string().contains("unexpected extra shuffle"));
 }
 
 #[test]

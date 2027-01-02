@@ -7,10 +7,12 @@ from uuid import uuid4
 
 from game_python import load_record, run_batch
 
+DEFAULT_MAX_STEPS = 512
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--max-steps", type=int, default=512)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
     args = parser.parse_args()
     tasks = {
         f"table-{n}": {"players": n, "max_steps": args.max_steps} for n in range(5, 11)

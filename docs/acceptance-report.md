@@ -8,7 +8,7 @@
 - **实验组**：`group = "A"`（无交流组）
 - **支持人数**：5、6、7、8、9、10 人
 - **平台**：Microsoft Windows 11 专业版 (10.0.22631)，x64 CPython 3.12.8，`rustc 1.100.1`，`cargo 1.100.1`，`uv 0.6.10`
-- **基线提交**：`spec27/integration`（含 #28–#42 及双轴 Code Review 修复）
+- **基线提交**：`spec27/integration`（含 #28–#42 及两轮双轴 Code Review 修复与重构）
 - **留待后续**：**B 组**（结构化公开交流、发言调度与虚假声明）由 [#17](https://github.com/Algieba-dean/SecretHitler/issues/17) 实施；[#1](https://github.com/Algieba-dean/SecretHitler/issues/1) 在 B 组完成跨组回归前保持开放。未实现强化学习训练、神经网络、数据库或前端。
 
 ## 自动化验证结果
@@ -20,9 +20,9 @@
 | Rust 单元、集成与属性测试 | `cargo test --workspace --locked` | **49 通过，0 失败**（`game-core` 42，`game-sim` 7，含 `proptest` 16 组 × 6 种人数 = 96 局逐步审计） |
 | Python 扩展构建 | `uv sync --locked --reinstall-package game-python` | 通过（PyO3 + maturin 1.9.6 锁定构建） |
 | Python 静态检查 | `uv run --locked ruff check tests/python game_python.pyi examples` | 通过（All checks passed） |
-| Python 格式检查 | `uv run --locked ruff format --check tests/python game_python.pyi examples` | 通过（14 files already formatted） |
+| Python 格式检查 | `uv run --locked ruff format --check tests/python game_python.pyi examples` | 通过（15 files already formatted） |
 | Python 类型检查 | `uv run --locked pyright` | 通过（0 errors, 0 warnings，含 `tests/python` 与 `examples`） |
-| Python 黑盒验收与属性测试 | `uv run --locked pytest` | **99 通过，0 失败**（含 `test_matrix.py` 55 项与 Hypothesis 非法行动隔离） |
+| Python 黑盒验收与属性测试 | `uv run --locked pytest` | **100 通过，0 失败**（含 `test_matrix.py` 55 项与 Hypothesis 非法行动隔离） |
 | 批量与复盘端到端演示 | `uv run --locked python examples/batch.py` 及 `examples/replay.py play/view/fork` | 通过 |
 
 ## 5–10 人 A 组规则验收矩阵（对照 #1）
@@ -57,7 +57,7 @@
   - 成对处决测试交换被处决者的隐藏身份（自由党 vs 普通法西斯）：存活自由党观察者与公开状态完全一致，知情法西斯同伴在 7–10 人局仍保留其固有 `known_roles` 差异。
   - 调查党籍对希特勒与普通法西斯均只返回 `PartyRevealed("Fascist")`，且不向其他座位泄露。
 - **随机性与确定性重放（#12）**：
-  - 默认从操作系统获取种子（`OsRng`），环境种子与随机策略种子相互独立。
+  - 默认随机起点由外层 `game-sim::resolve_seed`（及 Python `new_game` / `run_random`）从操作系统获取（`OsRng`），`game-core::new_game` 保持纯确定性并要求显式 `Config.seed`；环境种子与随机策略种子相互独立。
   - `step_with_shuffle`、快照和 JSON Lines 完整记录均按实际开局、行动和洗牌结果重新校验；缺失或篡改洗牌记录不会静默回退到种子随机生成。
   - 完整记录每 32 步附完整快照并逐行附 CRC32 校验，跨进程重放与 `from_start` 结果完全一致。
   - `audit.rs` 使用 `proptest` 在 5–10 人局按步核对 6 蓝 11 红守恒、身份名额、出局约束、追踪器上界、手牌张数、合法行动集与观察一致性；`test_random.py` 与 `test_batch.py` 验证超步数上限时留存可重放的 `StepLimit` 异常前缀。

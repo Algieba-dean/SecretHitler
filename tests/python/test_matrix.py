@@ -1,65 +1,38 @@
 """A-group acceptance through the public controller. One pytest item per cell."""
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, cast
 
 import pytest
+from helpers import (
+    BLUE as B,
+)
+from helpers import (
+    BOARDS,
+    QUOTAS,
+    Action,
+    advance,
+    make_roles,
+    reject,
+)
+from helpers import (
+    RED as R,
+)
+from helpers import (
+    cast_votes as vote,
+)
+from helpers import (
+    start_game as _start_game,
+)
 
 from game_python import Game, load_record, new_game, restore
 
-R, B = "Fascist", "Liberal"
-type Action = str | dict[str, Any]
-
-QUOTAS = {5: (3, 1), 6: (4, 1), 7: (4, 2), 8: (5, 2), 9: (5, 3), 10: (6, 3)}
-BOARDS = {
-    5: (None, None, "Peek", "Execute", "Execute"),
-    6: (None, None, "Peek", "Execute", "Execute"),
-    7: (None, "Investigate", "SpecialElection", "Execute", "Execute"),
-    8: (None, "Investigate", "SpecialElection", "Execute", "Execute"),
-    9: ("Investigate", "Investigate", "SpecialElection", "Execute", "Execute"),
-    10: ("Investigate", "Investigate", "SpecialElection", "Execute", "Execute"),
-}
-
 
 def start(n: int, deck: list[str], p: int = 0, swap: int = 0) -> Game:
-    f = QUOTAS[n][1]
-    roles = ["Hitler"] + [R] * f + [B] * (n - f - 1)
-    roles[0], roles[swap] = roles[swap], roles[0]
-    return new_game(n, seed=7, opening={"president": p, "roles": roles, "deck": deck})
+    return _start_game(n, deck, president=p, swap=swap)
 
 
-def advance(g: Game, seat: int, action: Action, order: list[str] | None = None):
-    if order is None:
-        view = g.step(seat, action)
-    else:
-        view = g.step_with_shuffle(seat, action, order)
-    piles = g.policies()
-    for color, total in ((R, 11), (B, 6)):
-        assert (
-            sum(piles[k].count(color) for k in ("hand", "draw", "discarded"))
-            + view["public"][color.lower()]
-            == total
-        )
-    return view
-
-
-def reject(g: Game, s: int, a: Action, error: str = "IllegalAction"):
-    before = g.snapshot()
-    with pytest.raises(ValueError, match=f"^{error}$"):
-        g.step(s, a)
-    assert g.snapshot() == before
-
-
-def vote(
-    g: Game, n: int, p: int, c: int, yes: bool, dead: set[int] | None = None
-) -> None:
-    dead = dead or set()
-    advance(g, p, {"Nominate": c})
-    for s in range(n):
-        if s not in dead:
-            advance(g, s, {"Vote": "Yes" if yes else "No"})
-
-
-def chaos(g: Game, n: int, rounds: int):
+def chaos(g: Game, n: int, rounds: int) -> None:
     for i in range(rounds * 3):
         vote(g, n, i % n, (i + 1) % n, False)
         state = g.observe(0)["public"]
@@ -69,7 +42,7 @@ def chaos(g: Game, n: int, rounds: int):
             assert state["phase"] == "Nomination"
 
 
-def ended(g: Game, n: int, winner: str, reason: str):
+def ended(g: Game, n: int, winner: str, reason: str) -> None:
     result = {"winner": winner, "reason": reason}
     assert g.outcome() == result
     for s in range(n):
@@ -81,26 +54,7 @@ def ended(g: Game, n: int, winner: str, reason: str):
     assert load_record(g.record()).at(g.position()).snapshot() == saved
 
 
-@pytest.mark.parametrize("n", range(5, 11))
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "setup_and_terms",
-        "chaos_blue",
-        "chaos_red",
-        "threshold",
-        "paired",
-        "ballots",
-        "recycle",
-        "veto_two",
-        "execution",
-    ],
-)
-def test_matrix(n: int, scenario: str):
-    globals()[scenario](n)
-
-
-def test_rejects_unsupported_configurations():
+def test_rejects_unsupported_configurations() -> None:
     for bad in (0, 4, 11):
         with pytest.raises(ValueError, match="^Players$"):
             new_game(bad)
@@ -110,7 +64,7 @@ def test_rejects_unsupported_configurations():
         new_game(5, group="B")
 
 
-def setup_and_terms(n: int):
+def setup_and_terms(n: int) -> None:
     g = new_game(n)
     opening = g.opening()
     lib, fas = QUOTAS[n]
@@ -164,19 +118,19 @@ def setup_and_terms(n: int):
     }
 
 
-def chaos_blue(n: int):
+def chaos_blue(n: int) -> None:
     g = start(n, [B] * 6 + [R] * 11)
     chaos(g, n, 5)
     ended(g, n, B, "FiveLiberal")
 
 
-def chaos_red(n: int):
+def chaos_red(n: int) -> None:
     g = start(n, [R] * 11 + [B] * 6)
     chaos(g, n, 6)
     ended(g, n, R, "SixFascist")
 
 
-def threshold(n: int):
+def threshold(n: int) -> None:
     for count in (2, 3):
         p, c = 3 * count % n, (3 * count + 1) % n
         for hitler in (True, False):
@@ -202,18 +156,18 @@ def threshold(n: int):
                 )
 
 
-def same_input(left: Game, right: Game, s: int):
+def assert_indistinguishable_view(left: Game, right: Game, s: int) -> None:
     assert left.observe(s) == right.observe(s)
     assert left.legal_actions(s) == right.legal_actions(s)
     for game in (left, right):
         reject(game, s, {"Execute": 0})
 
 
-def paired(n: int):
+def paired(n: int) -> None:
     deck = [B, R, R] + [B] * 5 + [R] * 9
     left = start(n, deck)
     other = start(n, deck, swap=1)
-    same_input(left, other, n - 1)
+    assert_indistinguishable_view(left, other, n - 1)
     informed = 2 if n >= 7 else 1
     assert (
         left.observe(informed)["known_roles"] != other.observe(informed)["known_roles"]
@@ -224,7 +178,7 @@ def paired(n: int):
     other = start(n, [B, B, R] + [B] * 4 + [R] * 10, p=1)
     left = start(n, deck, p=1)
     ally = 2 if n >= 7 else 0
-    same_input(left, other, 1)
+    assert_indistinguishable_view(left, other, 1)
     c = n - 1
     for g, hand, discard in ((left, [B, R, R], R), (other, [B, B, R], B)):
         vote(g, n, 1, c, True)
@@ -243,8 +197,8 @@ def paired(n: int):
         advance(g, c, {"Discard": R})
         for s in range(n):
             assert g.observe(s)["history"][-1] == {"Enacted": B}
-    same_input(left, other, ally)
-    same_input(left, other, c)
+    assert_indistinguishable_view(left, other, ally)
+    assert_indistinguishable_view(left, other, c)
     assert left.observe(1)["history"] != other.observe(1)["history"]
 
     # Change only the first secret discard. Both chancellors enact red.
@@ -254,11 +208,11 @@ def paired(n: int):
     for g, a, b in ((left, B, R), (other, R, B)):
         advance(g, 1, {"Discard": a})
         advance(g, c, {"Discard": b})
-    same_input(left, other, ally)
+    assert_indistinguishable_view(left, other, ally)
     assert left.observe(c)["history"] != other.observe(c)["history"]
 
 
-def ballots(n: int):
+def ballots(n: int) -> None:
     blank = start(n, [B] * 6 + [R] * 11)
     advance(blank, 0, {"Nominate": 1})
     for majority in (False, True):
@@ -270,7 +224,7 @@ def ballots(n: int):
                 advance(g, s, {"Vote": votes[s][1]})
                 assert g.observe(s)["history"][-1] == {"Voted": votes[s][1]}
                 reject(g, s, {"Vote": "Yes"})
-                same_input(blank, g, n - 1)
+                assert_indistinguishable_view(blank, g, n - 1)
             advance(g, n - 1, {"Vote": "No"})
             for s in range(n):
                 events = g.observe(s)["history"]
@@ -278,7 +232,7 @@ def ballots(n: int):
                 assert g.observe(s)["public"]["tracker"] == int(not majority)
 
 
-def recycle(n: int):
+def recycle(n: int) -> None:
     deck = [B, R, R] * 5 + [R, B]
     order = [R, B, R] * 4
     powers = "Peek" if n <= 6 else "SpecialElection"
@@ -315,7 +269,7 @@ def recycle(n: int):
         assert load_record(g.record()).at(g.position()).snapshot() == g.snapshot()
 
 
-def veto_two(n: int):
+def veto_at_tracker_two(n: int) -> None:
     g = start(n, [R] * 5 + [B, R, R] * 3 + [B] * 3)
     chaos(g, n, 5)
     for i in [15, 16]:
@@ -336,7 +290,7 @@ def veto_two(n: int):
     assert len(g.policies()["draw"]) == 8
 
 
-def _assert_unavailable_powers(g: Game, p: int, allowed: str | None):
+def _assert_unavailable_powers(g: Game, p: int, allowed: str | None) -> None:
     candidates: list[Action] = [
         {"Investigate": (p + 1) % g.observe(p)["public"]["players"]},
         {"SpecialElection": (p + 1) % g.observe(p)["public"]["players"]},
@@ -349,14 +303,13 @@ def _assert_unavailable_powers(g: Game, p: int, allowed: str | None):
             reject(g, p, action)
 
 
-def execution(n: int):
+def execution(n: int) -> None:
     deck = [B, R, R] * 5 + [B, R]
     board = BOARDS[n]
     left = start(n, deck, p=n - 1)
     # Swap seat 1 (Fascist) and seat 4 (Liberal); seat 2 and seat 3 stay Liberal
-    # in both games so paired execution views must remain identical.
-    f = QUOTAS[n][1]
-    alt_roles = ["Hitler"] + [R] * f + [B] * (n - f - 1)
+    # in small games so paired execution views must remain identical.
+    alt_roles = make_roles(n)
     alt_roles[1], alt_roles[4] = alt_roles[4], alt_roles[1]
     right = new_game(
         n, seed=7, opening={"president": n - 1, "roles": alt_roles, "deck": deck}
@@ -459,9 +412,9 @@ def execution(n: int):
         assert g.legal_actions(4) == []
         reject(g, 4, {"Vote": "Yes"})
     lib_observer = 3 if n <= 8 else 5
-    same_input(left, right, lib_observer)
+    assert_indistinguishable_view(left, right, lib_observer)
     if n <= 6:
-        same_input(left, right, 2)
+        assert_indistinguishable_view(left, right, 2)
     else:
         assert left.observe(2)["known_roles"] != right.observe(2)["known_roles"]
 
@@ -500,3 +453,22 @@ def execution(n: int):
     else:
         assert {"Nominate": fifth_p} not in legal
         reject(left, next_p, {"Nominate": fifth_p})
+
+
+SCENARIOS: list[Callable[[int], None]] = [
+    setup_and_terms,
+    chaos_blue,
+    chaos_red,
+    threshold,
+    paired,
+    ballots,
+    recycle,
+    veto_at_tracker_two,
+    execution,
+]
+
+
+@pytest.mark.parametrize("n", range(5, 11))
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda fn: fn.__name__)
+def test_matrix(n: int, scenario: Callable[[int], None]) -> None:
+    _ = cast(Any, scenario)(n)

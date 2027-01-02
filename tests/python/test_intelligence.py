@@ -1,14 +1,7 @@
 import pytest
+from helpers import BLUE, RED, enact_red, make_roles
 
-from game_python import Game, new_game, restore
-
-
-def enact_red(game: Game, n: int, p: int, c: int):
-    game.step(p, {"Nominate": c})
-    for i in range(n):
-        game.step(i, {"Vote": "Yes"})
-    for seat in (p, c):
-        game.step(seat, {"Discard": "Fascist"})
+from game_python import new_game, restore
 
 
 def test_investigation_exposes_target_but_only_president_gets_party():
@@ -16,9 +9,9 @@ def test_investigation_exposes_target_but_only_president_gets_party():
         9,
         seed=7,
         opening={
-            "roles": ["Hitler"] + ["Fascist"] * 3 + ["Liberal"] * 5,
+            "roles": make_roles(9),
             "president": 8,
-            "deck": ["Fascist"] * 11 + ["Liberal"] * 6,
+            "deck": [RED] * 11 + [BLUE] * 6,
         },
     )
     enact_red(game, 9, 8, 1)

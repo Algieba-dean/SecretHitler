@@ -1,5 +1,5 @@
-use super::*;
-use serde::de::Error as _;
+use crate::{Action, Error, Game, Group, Opening, Policy, Seat, legislation::ShuffleSource};
+use serde::{Deserialize, Serialize, de::Error as _};
 use serde_json::Value;
 
 const VERSION: u32 = 1;
@@ -49,7 +49,7 @@ impl Game {
 // Never deserialize Game directly. Only the opening, accepted actions and
 // actual random inputs are authoritative when importing an external checkpoint.
 #[derive(Deserialize)]
-struct Inputs {
+struct SnapshotEnvelope {
     version: u32,
     rules: u32,
     group: Group,
@@ -68,7 +68,7 @@ struct Prefix {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = Value::deserialize(deserializer)?;
-        let inputs = Inputs::deserialize(&wire).map_err(D::Error::custom)?;
+        let inputs = SnapshotEnvelope::deserialize(&wire).map_err(D::Error::custom)?;
         let prefix = inputs.game;
         if inputs.version != VERSION || inputs.position != prefix.actions.len() {
             return Err(D::Error::custom(format!(
@@ -76,36 +76,28 @@ impl<'de> Deserialize<'de> for Snapshot {
                 inputs.position
             )));
         }
-        let mut game = new_game(Config {
-            players: prefix
-                .opening
-                .roles
-                .len()
-                .try_into()
-                .map_err(D::Error::custom)?,
-            group: inputs.group,
-            rules: inputs.rules,
-            opening: Some(prefix.opening),
-            seed: Some(prefix.seed),
-        })
-        .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
+        let mut game = Game::from_opening(inputs.rules, inputs.group, prefix.seed, prefix.opening)
+            .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
         let mut orders = prefix.shuffles.into_iter();
         for (idx, (seat, action)) in prefix.actions.into_iter().enumerate() {
             let pos = idx + 1;
             // Supply only actual recorded outcomes on demand. A short or invalid
             // shuffle list must never fall back to seeded random generation.
-            game.supplied_shuffle
-                .get_or_insert_with(|| orders.next().unwrap_or_default());
-            game.step(seat, action).map_err(|_| {
-                D::Error::custom(format!("snapshot position {pos}: invalid action"))
-            })?;
-            if game.invalid_shuffle {
-                return Err(D::Error::custom(format!(
-                    "snapshot position {pos}: missing or invalid shuffle"
-                )));
-            }
+            let mut source = ShuffleSource::RecordedStream(&mut orders);
+            game.step_inner(seat, action, &mut source)
+                .map_err(|error| match error {
+                    Error::Shuffle => D::Error::custom(format!(
+                        "snapshot position {pos}: missing or invalid shuffle"
+                    )),
+                    _ => D::Error::custom(format!("snapshot position {pos}: invalid action")),
+                })?;
         }
-        game.supplied_shuffle = None;
+        if orders.next().is_some() {
+            return Err(D::Error::custom(format!(
+                "snapshot position {}: unexpected extra shuffle",
+                inputs.position
+            )));
+        }
         let snapshot = Snapshot {
             version: inputs.version,
             rules: inputs.rules,

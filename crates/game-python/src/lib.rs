@@ -8,7 +8,7 @@ fn error(e: Error) -> PyErr {
     PyValueError::new_err(format!("{e:?}"))
 }
 
-fn output(py: Python<'_>, value: impl Serialize) -> PyResult<Py<PyAny>> {
+fn to_py_value(py: Python<'_>, value: impl Serialize) -> PyResult<Py<PyAny>> {
     let json = serde_json::to_string(&value).map_err(|_| PyValueError::new_err("Serialization"))?;
     Ok(py.import("json")?.call_method1("loads", (json,))?.unbind())
 }
@@ -21,7 +21,7 @@ fn invalid() -> PyErr {
 }
 
 // Only accept plain Python data. Never coerce bool or call a foreign __index__.
-fn data(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
+fn py_to_json(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
     if depth == 0 {
         return Err(invalid());
     }
@@ -43,7 +43,7 @@ fn data(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
     if let Ok(list) = value.cast_exact::<PyList>() {
         return list
             .iter()
-            .map(|v| data(&v, depth - 1))
+            .map(|v| py_to_json(&v, depth - 1))
             .collect::<PyResult<_>>()
             .map(Value::Array);
     }
@@ -55,7 +55,7 @@ fn data(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
                 .map_err(|_| invalid())?
                 .extract::<String>()
                 .map_err(|_| invalid())?;
-            map.insert(key, data(&v, depth - 1)?);
+            map.insert(key, py_to_json(&v, depth - 1)?);
         }
         return Ok(Value::Object(map));
     }
@@ -72,27 +72,36 @@ fn decode<T: DeserializeOwned + Serialize>(raw: Value) -> PyResult<T> {
     Ok(result)
 }
 
-fn input<T: DeserializeOwned + Serialize>(value: &Bound<'_, PyAny>) -> PyResult<T> {
-    decode(data(value, 16)?)
+fn decode_py<T: DeserializeOwned + Serialize>(value: &Bound<'_, PyAny>) -> PyResult<T> {
+    decode(py_to_json(value, 16)?)
+}
+
+fn config_from_fields(players: u8, fields: serde_json::Map<String, Value>) -> PyResult<Config> {
+    let mut config = serde_json::to_value(Config::new(players)).map_err(|_| invalid())?;
+    for (key, value) in fields {
+        if key == "players" {
+            return Err(invalid());
+        }
+        config[key] = value;
+    }
+    decode(config)
 }
 
 fn configuration(
     players: &Bound<'_, PyAny>,
     options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Config> {
-    let mut config = serde_json::to_value(Config::new(input(players)?)).map_err(|_| invalid())?;
-    if let Some(options) = options {
-        let Value::Object(fields) = data(options, 16)? else {
-            return Err(invalid());
-        };
-        for (key, value) in fields {
-            if key == "players" {
+    let count: u8 = decode_py(players)?;
+    let fields = match options {
+        Some(options) => {
+            let Value::Object(fields) = py_to_json(options, 16)? else {
                 return Err(invalid());
-            }
-            config[key] = value;
+            };
+            fields
         }
-    }
-    decode(config)
+        None => serde_json::Map::new(),
+    };
+    config_from_fields(count, fields)
 }
 
 #[pyfunction]
@@ -101,13 +110,14 @@ fn new_game(
     players: &Bound<'_, PyAny>,
     options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Controller> {
-    game_core::new_game(configuration(players, options)?)
-        .map(Controller)
-        .map_err(error)
+    let mut config = configuration(players, options)?;
+    config.seed = Some(game_sim::resolve_seed(config.seed).map_err(error)?);
+    game_core::new_game(config).map(Controller).map_err(error)
 }
+
 #[pyfunction]
 fn restore(snapshot: &Bound<'_, PyAny>) -> PyResult<Controller> {
-    let checked = serde_json::from_value(data(snapshot, 32)?)
+    let checked = serde_json::from_value(py_to_json(snapshot, 32)?)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(Controller(Game::restore(&checked)))
 }
@@ -115,7 +125,7 @@ fn restore(snapshot: &Bound<'_, PyAny>) -> PyResult<Controller> {
 #[pymethods]
 impl Controller {
     fn summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.summary())
+        to_py_value(py, self.0.summary())
     }
 
     fn record(&self) -> PyResult<String> {
@@ -123,7 +133,7 @@ impl Controller {
     }
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.snapshot())
+        to_py_value(py, self.0.snapshot())
     }
 
     fn fork(&self) -> Self {
@@ -139,15 +149,15 @@ impl Controller {
     }
 
     fn outcome(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.outcome())
+        to_py_value(py, self.0.outcome())
     }
 
     fn policies(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.policies())
+        to_py_value(py, self.0.policies())
     }
 
     fn shuffles(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.shuffles())
+        to_py_value(py, self.0.shuffles())
     }
 
     fn seed(&self) -> u64 {
@@ -155,11 +165,11 @@ impl Controller {
     }
 
     fn opening(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.opening())
+        to_py_value(py, self.0.opening())
     }
 
     fn legal_actions(&self, py: Python<'_>, seat: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.legal_actions(input(seat)?).map_err(error)?)
+        to_py_value(py, self.0.legal_actions(decode_py(seat)?).map_err(error)?)
     }
 
     fn step_with_shuffle(
@@ -169,10 +179,10 @@ impl Controller {
         action: &Bound<'_, PyAny>,
         order: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        output(
+        to_py_value(
             py,
             self.0
-                .step_with_shuffle(input(seat)?, input(action)?, input(order)?)
+                .step_with_shuffle(decode_py(seat)?, decode_py(action)?, decode_py(order)?)
                 .map_err(error)?,
         )
     }
@@ -183,14 +193,16 @@ impl Controller {
         seat: &Bound<'_, PyAny>,
         action: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        output(
+        to_py_value(
             py,
-            self.0.step(input(seat)?, input(action)?).map_err(error)?,
+            self.0
+                .step(decode_py(seat)?, decode_py(action)?)
+                .map_err(error)?,
         )
     }
 
     fn observe(&self, py: Python<'_>, seat: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        output(py, self.0.observe(input(seat)?).map_err(error)?)
+        to_py_value(py, self.0.observe(decode_py(seat)?).map_err(error)?)
     }
 }
 
@@ -218,16 +230,18 @@ impl Replay {
     fn position(&self) -> usize {
         self.0.position()
     }
+
     fn at(&self, position: &Bound<'_, PyAny>) -> PyResult<Controller> {
         self.0
-            .at(input(position)?)
+            .at(decode_py(position)?)
             .map(Controller)
             .map_err(replay_error)
     }
+
     #[pyo3(name = "from_start")]
     fn replay_from_start(&self, position: &Bound<'_, PyAny>) -> PyResult<Controller> {
         self.0
-            .from_start(input(position)?)
+            .from_start(decode_py(position)?)
             .map(Controller)
             .map_err(replay_error)
     }
@@ -246,7 +260,7 @@ fn game_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 fn batch_task(id: String, raw: &Bound<'_, PyAny>) -> PyResult<game_sim::Task> {
     let dict = raw.cast_exact::<PyDict>().map_err(|_| invalid())?;
-    let mut fields = match data(dict, 16)? {
+    let mut fields = match py_to_json(dict, 16)? {
         Value::Object(map) => map,
         _ => return Err(invalid()),
     };
@@ -259,16 +273,8 @@ fn batch_task(id: String, raw: &Bound<'_, PyAny>) -> PyResult<game_sim::Task> {
         Some(v) => decode::<Option<usize>>(v)?.unwrap_or(game_sim::DEFAULT_MAX_STEPS),
         None => game_sim::DEFAULT_MAX_STEPS,
     };
-    let mut config = serde_json::to_value(Config::new(decode(players)?)).map_err(|_| invalid())?;
-    for (key, value) in fields {
-        config[key] = value;
-    }
-    Ok(game_sim::Task {
-        id,
-        config: decode(config)?,
-        policy_seed,
-        max_steps,
-    })
+    let config = config_from_fields(decode(players)?, fields)?;
+    Ok(game_sim::Task::new(id, config, policy_seed, max_steps))
 }
 
 #[pyfunction]
@@ -286,27 +292,29 @@ fn run_batch(
             .cast_exact::<PyDict>()
             .map_err(|_| invalid())?
             .iter()
-            .map(|(id, raw)| batch_task(input(&id)?, &raw))
+            .map(|(id, raw)| batch_task(decode_py(&id)?, &raw))
             .collect::<PyResult<Vec<_>>>()?,
         (None, Some(players), Some(games)) => {
-            let count: u32 = input(games)?;
-            let players = input(players)?;
+            let count: u32 = decode_py(games)?;
+            let players = decode_py(players)?;
             (0..count)
-                .map(|id| game_sim::Task {
-                    id: id.to_string(),
-                    config: Config::new(players),
-                    policy_seed: None,
-                    max_steps: game_sim::DEFAULT_MAX_STEPS,
+                .map(|id| {
+                    game_sim::Task::new(
+                        id.to_string(),
+                        Config::new(players),
+                        None,
+                        game_sim::DEFAULT_MAX_STEPS,
+                    )
                 })
                 .collect()
         }
         _ => return Err(invalid()),
     };
-    let workers = workers.map(input).transpose()?.unwrap_or(1);
+    let workers = workers.map(decode_py).transpose()?.flatten().unwrap_or(1);
     let mode_str = match options {
         None => "summary".to_string(),
         Some(opts) => {
-            let Value::Object(mut fields) = data(opts, 4)? else {
+            let Value::Object(mut fields) = py_to_json(opts, 4)? else {
                 return Err(invalid());
             };
             let mode = match fields.remove("mode") {
@@ -328,7 +336,7 @@ fn run_batch(
     let batch = py
         .detach(move || game_sim::run_batch(jobs, workers, mode))
         .map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
-    output(py, batch)
+    to_py_value(py, batch)
 }
 
 #[pyfunction]
@@ -342,9 +350,9 @@ fn run_random(
 ) -> PyResult<(Controller, u64, Py<PyAny>)> {
     let run = game_sim::run_random(
         configuration(players, options)?,
-        policy_seed.map(input).transpose()?.flatten(),
+        policy_seed.map(decode_py).transpose()?.flatten(),
         max_steps
-            .map(input)
+            .map(decode_py)
             .transpose()?
             .flatten()
             .unwrap_or(game_sim::DEFAULT_MAX_STEPS),
@@ -353,6 +361,6 @@ fn run_random(
     Ok((
         Controller(run.game),
         run.policy_seed,
-        output(py, run.anomaly)?,
+        to_py_value(py, run.anomaly)?,
     ))
 }

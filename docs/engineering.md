@@ -41,7 +41,7 @@ cargo clippy -p game-core --locked --all-targets -- -D warnings
 
 可用 `uv tool install pre-commit` 安装提交检查工具，再运行 `pre-commit install` 和 `pre-commit run --all-files`。单独复验开局场景用 `cargo test -p game-core --locked --test opening`。
 
-`new_game(Config::new(7))` 默认采用规则版本 1 与 A 组。座位从 0 开始，牌序从顶到底。可信控制器按需设置 `Config.seed` 与 `Config.opening`，省略种子时自动从操作系统获取，指定开局时以实际分配为准。审计通过 `Game::seed` 和 `Game::opening` 保留两者，跨版本回放应以实际分配为准。策略仅接收自己座位的 `observe` 与 `legal_actions` 结果。
+`new_game(Config { seed: Some(7), ..Config::new(7) })` 默认采用规则版本 1 与 A 组。座位从 0 开始，牌序从顶到底。`game-core::new_game` 保持纯确定性，要求调用方提供 `Config.seed`（缺失时返回 `Error::Seed`）；`game-sim::resolve_seed`、`game-sim::run_random` 和 Python 的 `new_game` / `run_random` 在省略种子时自动从操作系统获取。指定开局时以实际分配为准。审计通过 `Game::seed` 和 `Game::opening` 保留两者，跨版本回放应以实际分配为准。`observe` 和 `step` 均返回对应座位的观察结果（含 `legal_actions`），策略仅接收自己座位的观察与合法选项。
 
 ### 从 Windows 干净检出构建 Python 绑定
 

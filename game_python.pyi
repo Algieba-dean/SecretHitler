@@ -1,15 +1,18 @@
-from typing import Any, overload
+from typing import Any, Literal, overload
+
+type RecordMode = Literal["summary", "full"]
+type GroupName = Literal["A", "B"]
 
 @overload
 def run_batch(
     tasks: dict[str, dict[str, Any]],
     *,
-    workers: int = ...,
-    mode: str = ...,
+    workers: int | None = ...,
+    mode: RecordMode = ...,
 ) -> dict[str, Any]: ...
 @overload
 def run_batch(
-    *, players: int, games: int, workers: int = ..., mode: str = ...
+    *, players: int, games: int, workers: int | None = ..., mode: RecordMode = ...
 ) -> dict[str, Any]: ...
 
 class Replay:
@@ -42,7 +45,7 @@ def restore(snapshot: dict[str, Any]) -> Game: ...
 def new_game(
     players: int,
     *,
-    group: str = ...,
+    group: GroupName = ...,
     rules: int = ...,
     seed: int | None = ...,
     opening: dict[str, Any] | None = ...,
@@ -50,7 +53,7 @@ def new_game(
 def run_random(
     players: int,
     *,
-    group: str = ...,
+    group: GroupName = ...,
     rules: int = ...,
     seed: int | None = ...,
     opening: dict[str, Any] | None = ...,

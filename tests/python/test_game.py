@@ -1,6 +1,7 @@
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from helpers import fifth_hand
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -12,7 +13,15 @@ def test_opening_is_private():
     assert game.seed() == 2**64 - 1
     assert game.opening() == new_game(5, seed=game.seed()).opening()
     view = game.observe(0)
-    assert set(view) == {"seat", "public", "known_roles", "history", "hand"}
+    assert set(view) == {
+        "seat",
+        "public",
+        "known_roles",
+        "history",
+        "hand",
+        "legal_actions",
+    }
+    assert view["legal_actions"] == game.legal_actions(0)
     assert view["seat"] == 0
     assert view["public"]["phase"] == "Nomination"
     assert view["known_roles"][0] == game.opening()["roles"][0]
@@ -100,7 +109,7 @@ def test_foreign_types_never_become_valid_inputs():
         with pytest.raises(ValueError):
             new_game(5, opening=game.opening() | extra)
     with pytest.raises(ValueError):
-        new_game(5, group=Name("A"))
+        new_game(5, group=cast(Any, Name("A")))
     game.step(seat, {"Nominate": target})
     with pytest.raises(ValueError):
         game.step(seat, {"Vote": {"Yes": None}})
@@ -109,7 +118,7 @@ def test_foreign_types_never_become_valid_inputs():
     with pytest.raises(ValueError, match="^InvalidInput$"):
         load_record(Name(game.record()))
     with pytest.raises(ValueError, match="^InvalidInput$"):
-        run_batch(players=5, games=1, mode=Name("summary"))
+        run_batch(players=5, games=1, mode=cast(Any, Name("summary")))
     with pytest.raises(ValueError, match="^InvalidInput$"):
         run_batch({"a": {Name("players"): 5}})
     with pytest.raises(ValueError, match="^InvalidInput$"):
@@ -140,27 +149,6 @@ def test_unanimous_election_ignores_illegal_steps(players: int, seed: int):
             "president": president,
             "chancellor": target,
         }
-
-
-def fifth_hand(win: bool):
-    blue, red = "Liberal", "Fascist"
-    opening = {
-        "president": 4,
-        "roles": ["Hitler", "Fascist", blue, blue, blue],
-        "deck": [blue, red, red] * 4
-        + ([blue, red, red, blue, red] if win else [red, red, red, blue, blue]),
-    }
-    game = new_game(5, opening=opening, seed=7)
-    for p, c in [(4, 1), (0, 2), (1, 3), (2, 4), (3, 0)]:
-        game.step(p, {"Nominate": c})
-        for i in range(5):
-            game.step(i, {"Vote": "Yes"})
-        assert len(game.observe(p)["hand"]) == 3
-        assert game.observe(c)["hand"] == []
-        game.step(p, {"Discard": red})
-        if c:
-            game.step(c, {"Discard": red})
-    return game
 
 
 def test_fifth_blue_ends_without_reshuffle():

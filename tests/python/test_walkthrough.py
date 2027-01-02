@@ -62,7 +62,15 @@ def test_view_shows_only_one_voters_memory_and_reports_bad_positions(tmp_path: P
     )
     command = [sys.executable, EXAMPLE, "view", path, "--seat", "1", "--position"]
     view = json.loads(subprocess.check_output([*command, "2"]))
-    assert set(view) == {"seat", "public", "known_roles", "history", "hand"}
+    assert set(view) == {
+        "seat",
+        "public",
+        "known_roles",
+        "history",
+        "hand",
+        "legal_actions",
+    }
+    assert view["legal_actions"] == [{"Vote": "Yes"}, {"Vote": "No"}]
     assert view["seat"] == 1
     assert len(view["history"]) == 1
     assert "Nominated" in view["history"][0]

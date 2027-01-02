@@ -1,5 +1,7 @@
-use game_core::Config;
-use game_sim::{DEFAULT_MAX_STEPS, RecordMode, Task, run_batch};
+#[path = "../benches/workload.rs"]
+mod workload;
+
+use game_sim::{RecordMode, run_batch};
 use std::io::{self, Write};
 
 fn main() {
@@ -10,27 +12,11 @@ fn main() {
         Some("full") => RecordMode::Full,
         _ => panic!("expected summary or full"),
     };
-    let tasks = (0..64)
-        .map(|i| Task {
-            id: i.to_string(),
-            config: Config {
-                seed: Some(31 + i),
-                ..Config::new(n)
-            },
-            policy_seed: Some(117 + i),
-            max_steps: DEFAULT_MAX_STEPS,
-        })
-        .collect();
+    let tasks = workload::batch_tasks(n);
     let result = run_batch(tasks, 1, mode).unwrap();
-    assert_eq!(result.results.len(), 64);
-    println!(
-        "{}",
-        result
-            .results
-            .values()
-            .map(|r| r.summary.length)
-            .sum::<usize>()
-    );
+    assert_eq!(result.results.len(), workload::BATCH_GAMES);
+    let total_steps: usize = result.results.values().map(|r| r.summary.length).sum();
+    println!("{} {}", workload::BATCH_GAMES, total_steps);
     io::stdout().flush().unwrap();
     // Keep this batch alive until the parent reads the Windows working set.
     io::stdin().read_line(&mut String::new()).unwrap();

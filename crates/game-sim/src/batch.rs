@@ -3,12 +3,36 @@ use game_core::{Config, Error, Summary};
 use serde::Serialize;
 use std::{collections::BTreeMap, thread};
 
-#[derive(Clone)]
-pub struct Task {
-    pub id: String,
+#[derive(Clone, Serialize)]
+pub struct RunSpec {
+    #[serde(flatten)]
     pub config: Config,
     pub policy_seed: Option<u64>,
     pub max_steps: usize,
+}
+
+#[derive(Clone)]
+pub struct Task {
+    pub id: String,
+    pub spec: RunSpec,
+}
+
+impl Task {
+    pub fn new(
+        id: impl Into<String>,
+        config: Config,
+        policy_seed: Option<u64>,
+        max_steps: usize,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            spec: RunSpec {
+                config,
+                policy_seed,
+                max_steps,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,9 +62,7 @@ pub enum Failure {
     Interrupted(Anomaly),
     Rejected {
         #[serde(flatten)]
-        config: Config,
-        policy_seed: Option<u64>,
-        max_steps: usize,
+        spec: RunSpec,
         actual: String,
     },
 }
@@ -53,7 +75,11 @@ pub enum BatchError {
 
 impl Batch {
     fn play(&mut self, task: &Task, mode: RecordMode) -> Result<(), Error> {
-        let run = run_random(task.config.clone(), task.policy_seed, task.max_steps)?;
+        let run = run_random(
+            task.spec.config.clone(),
+            task.spec.policy_seed,
+            task.spec.max_steps,
+        )?;
         if let Some(anomaly) = run.anomaly {
             self.anomalies
                 .insert(task.id.clone(), Failure::Interrupted(anomaly));
@@ -101,9 +127,7 @@ pub fn run_batch(tasks: Vec<Task>, workers: usize, mode: RecordMode) -> Result<B
                                 batch.anomalies.insert(
                                     task.id.clone(),
                                     Failure::Rejected {
-                                        config: task.config.clone(),
-                                        policy_seed: task.policy_seed,
-                                        max_steps: task.max_steps,
+                                        spec: task.spec.clone(),
                                         actual: format!("{error:?}"),
                                     },
                                 );

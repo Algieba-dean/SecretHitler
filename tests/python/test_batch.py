@@ -77,3 +77,9 @@ def test_example_keeps_diagnostics_after_process_exit(tmp_path: Path) -> None:
     for failure in failures.values():
         assert isinstance(failure["policy_seed"], int)
         assert load_record(failure["record"]).at(2).seed() == failure["seed"]
+
+
+def test_run_batch_accepts_explicit_none_workers() -> None:
+    batch = run_batch(players=5, games=2, workers=None)
+    assert batch["anomalies"] == {}
+    assert set(batch["results"]) == {"0", "1"}

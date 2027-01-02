@@ -1,4 +1,10 @@
-use super::*;
+use crate::{
+    Action, Error, Event, Game, Group, Opening, Outcome, Policy, Seat, Snapshot,
+    legislation::ShuffleSource,
+};
+use serde::{Deserialize, Serialize};
+
+const SNAPSHOT_INTERVAL: usize = 32;
 
 #[derive(Debug)]
 pub struct ReplayError {
@@ -31,19 +37,8 @@ struct Header {
 
 impl Header {
     fn start(&self) -> Result<Game, ReplayError> {
-        new_game(Config {
-            players: self
-                .opening
-                .roles
-                .len()
-                .try_into()
-                .map_err(|_| error(0, "players"))?,
-            rules: self.rules,
-            group: self.group,
-            seed: Some(self.seed),
-            opening: Some(self.opening.clone()),
-        })
-        .map_err(|_| error(0, "incompatible or invalid opening"))
+        Game::from_opening(self.rules, self.group, self.seed, self.opening.clone())
+            .map_err(|_| error(0, "incompatible or invalid opening"))
     }
 }
 
@@ -78,7 +73,9 @@ impl Game {
             position,
             seat,
             action,
-            snapshot: position.is_multiple_of(INTERVAL).then(|| self.snapshot()),
+            snapshot: position
+                .is_multiple_of(SNAPSHOT_INTERVAL)
+                .then(|| self.snapshot()),
             events: self
                 .history
                 .iter()
@@ -89,9 +86,7 @@ impl Game {
             shuffle: self.shuffles.get(index).map(Vec::as_slice),
         }
     }
-}
 
-impl Game {
     /// Omniscient UTF-8 JSON Lines. Only build these on demand.
     pub fn record(&self) -> Result<String, ReplayError> {
         let header = Header {
@@ -110,17 +105,26 @@ impl Game {
             let position = game.position() + 1;
             let lengths: Vec<_> = game.history.iter().map(Vec::len).collect();
             let index = game.shuffles.len();
-            game.supplied_shuffle
-                .get_or_insert_with(|| self.shuffles.get(index).cloned().unwrap_or_default());
-            game.step(seat, action)
-                .map_err(|_| error(position, "illegal action"))?;
-            if game.invalid_shuffle {
-                return Err(error(position, "invalid shuffle"));
-            }
+            let expected = self.shuffles.get(index).map(Vec::as_slice);
+            let mut source = ShuffleSource::RecordedExact(expected);
+            game.step_inner(seat, action, &mut source)
+                .map_err(|err| match err {
+                    Error::Shuffle => error(position, "invalid shuffle"),
+                    _ => error(position, "illegal action"),
+                })?;
             text.push_str(&encode(position, game.frame(lengths, index))?);
             text.push('\n');
         }
         Ok(text)
+    }
+
+    pub fn summary(&self) -> Summary {
+        Summary {
+            kind: "summary",
+            replayable: false,
+            length: self.position(),
+            outcome: self.outcome(),
+        }
     }
 }
 
@@ -132,35 +136,24 @@ pub struct Summary {
     pub outcome: Option<Outcome>,
 }
 
-impl Game {
-    pub fn summary(&self) -> Summary {
-        Summary {
-            kind: "summary",
-            replayable: false,
-            length: self.position(),
-            outcome: self.outcome(),
-        }
-    }
-}
-
-const INTERVAL: usize = 32;
-
 #[derive(Deserialize)]
-struct Input {
+struct RecordStep {
     seat: Seat,
     action: Action,
     shuffle: Option<Vec<Policy>>,
 }
 
-impl Input {
+impl RecordStep {
     fn apply(&self, game: &mut Game) -> Result<(), ReplayError> {
         let position = game.position() + 1;
-        // An empty sentinel makes unrecorded demand fail instead of using the seed.
-        game.supplied_shuffle = Some(self.shuffle.clone().unwrap_or_default());
-        game.step(self.seat, self.action)
-            .map_err(|_| error(position, "illegal action"))?;
-        let used = game.supplied_shuffle.take().is_none();
-        if game.invalid_shuffle || used != self.shuffle.is_some() {
+        let mut source = ShuffleSource::RecordedExact(self.shuffle.as_deref());
+        game.step_inner(self.seat, self.action, &mut source)
+            .map_err(|err| match err {
+                Error::Shuffle => error(position, "missing or invalid shuffle"),
+                _ => error(position, "illegal action"),
+            })?;
+        let unconsumed = matches!(source, ShuffleSource::RecordedExact(Some(_)));
+        if unconsumed {
             return Err(error(position, "missing or invalid shuffle"));
         }
         Ok(())
@@ -170,7 +163,7 @@ impl Input {
 /// A verified immutable record. The original controller need no longer exist.
 pub struct Replay {
     header: Header,
-    inputs: Vec<Input>,
+    steps: Vec<RecordStep>,
     snapshots: Vec<Snapshot>,
 }
 
@@ -184,15 +177,15 @@ impl Replay {
             return Err(error(0, "incompatible record"));
         }
         let mut game = header.start()?;
-        let mut inputs = Vec::new();
+        let mut steps = Vec::new();
         let mut snapshots = Vec::new();
         for line in lines {
-            let position = inputs.len() + 1;
-            let input: Input = serde_json::from_str(line)
+            let position = steps.len() + 1;
+            let step: RecordStep = serde_json::from_str(line)
                 .map_err(|_| error(position, "invalid JSON, action or shuffle"))?;
             let lengths = game.history.iter().map(Vec::len).collect();
             let index = game.shuffles.len();
-            input.apply(&mut game)?;
+            step.apply(&mut game)?;
             let frame = game.frame(lengths, index);
             if encode(position, &frame)? != line {
                 return Err(error(
@@ -203,27 +196,24 @@ impl Replay {
             if let Some(snapshot) = frame.snapshot {
                 snapshots.push(snapshot);
             }
-            inputs.push(input);
+            steps.push(step);
         }
-        if inputs.len() != header.length {
-            return Err(error(
-                inputs.len().min(header.length) + 1,
-                "length mismatch",
-            ));
+        if steps.len() != header.length {
+            return Err(error(steps.len().min(header.length) + 1, "length mismatch"));
         }
         Ok(Self {
             header,
-            inputs,
+            steps,
             snapshots,
         })
     }
 
     pub fn position(&self) -> usize {
-        self.inputs.len()
+        self.steps.len()
     }
 
     pub fn at(&self, position: usize) -> Result<Game, ReplayError> {
-        self.seek(position, position / INTERVAL)
+        self.seek(position, position / SNAPSHOT_INTERVAL)
     }
 
     pub fn from_start(&self, position: usize) -> Result<Game, ReplayError> {
@@ -239,8 +229,8 @@ impl Replay {
         } else {
             Game::restore(&self.snapshots[checkpoint - 1])
         };
-        for input in &self.inputs[game.position()..position] {
-            input.apply(&mut game)?;
+        for step in &self.steps[game.position()..position] {
+            step.apply(&mut game)?;
         }
         Ok(game)
     }
