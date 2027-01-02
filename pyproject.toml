@@ -7,7 +7,10 @@ requires-python = ">=3.12,<3.13"
 link-mode = "copy"
 
 [tool.uv.workspace]
-members = []
+members = ["packages/research"]
+
+[tool.uv.sources]
+research = { workspace = true }
 
 [build-system]
 requires = ["maturin==1.9.6"]
@@ -19,12 +22,26 @@ locked = true
 features = ["pyo3/extension-module"]
 
 [dependency-groups]
-dev = ["pytest", "hypothesis", "ruff", "pyright", "maturin==1.9.6"]
+dev = ["pytest", "hypothesis", "ruff", "pyright", "maturin==1.9.6", "research"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python", "packages/research/tests"]
 
 [tool.pyright]
-include = ["tests/python", "examples"]
+include = ["tests/python", "examples", "packages/research"]
 venvPath = "."
 venv = ".venv"
 
 [tool.ruff.lint]
-extend-select = ["I"]
+extend-select = ["I", "B", "C901", "PLR0915"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.ruff.lint.pylint]
+max-statements = 80
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["C901", "PLR0915"]
+"packages/*/tests/**/*.py" = ["C901", "PLR0915"]
+"examples/*.py" = ["PLR0915"]

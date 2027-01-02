@@ -12,7 +12,13 @@ def run_batch(
 ) -> dict[str, Any]: ...
 @overload
 def run_batch(
-    *, players: int, games: int, workers: int | None = ..., mode: RecordMode = ...
+    *,
+    players: int,
+    games: int,
+    workers: int | None = ...,
+    mode: RecordMode = ...,
+    group: GroupName = ...,
+    protocol: dict[str, Any] | None = ...,
 ) -> dict[str, Any]: ...
 
 class Replay:
@@ -49,6 +55,7 @@ def new_game(
     rules: int = ...,
     seed: int | None = ...,
     opening: dict[str, Any] | None = ...,
+    protocol: dict[str, Any] | None = ...,
 ) -> Game: ...
 def run_random(
     players: int,
@@ -57,6 +64,7 @@ def run_random(
     rules: int = ...,
     seed: int | None = ...,
     opening: dict[str, Any] | None = ...,
+    protocol: dict[str, Any] | None = ...,
     policy_seed: int | None = ...,
     max_steps: int | None = ...,
 ) -> tuple[Game, int, dict[str, Any] | None]: ...

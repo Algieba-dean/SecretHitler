@@ -8,6 +8,7 @@ impl Game {
             .first_chunk::<3>()
             .expect("deck replenished before peek");
         self.history[self.public.president.0 as usize].push(Event::Peeked(*top));
+        self.record_peek(self.public.president);
         self.rotate();
     }
 
@@ -26,6 +27,7 @@ impl Game {
             Role::Hitler | Role::Fascist => Party::Fascist,
         };
         self.announce(Event::Investigated(target));
+        self.record_investigate(self.public.president, target);
         self.history[self.public.president.0 as usize].push(Event::PartyRevealed(party));
         self.rotate();
     }
@@ -38,6 +40,7 @@ impl Game {
         self.special_election_caller = Some(seat);
         self.public.president = target;
         self.public.phase = Phase::Nomination;
+        self.enter_nomination_window();
     }
 
     pub(crate) fn execute(&mut self, target: Seat) {

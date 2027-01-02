@@ -45,7 +45,7 @@ def script(n: int) -> list[Move]:
         5: [(0, 2), (2, 3)],
         6: [(5, 3), (0, 1)],
     }.get(n, [(5, 6), (6, 1)])
-    for (p, c), response in zip(governments, ["AcceptVeto", "RejectVeto"]):
+    for (p, c), response in zip(governments, ["AcceptVeto", "RejectVeto"], strict=True):
         elect(p, c)
         moves.append((c, "RequestVeto", None))
         moves.append((p, response, None))

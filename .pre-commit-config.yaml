@@ -12,4 +12,4 @@ repos:
         language: system
         entry: powershell -ExecutionPolicy Bypass -File scripts/check.ps1
         pass_filenames: false
-        files: '(^Cargo\.|^crates/|^pyproject\.toml|^uv\.lock|\.pyi?$|^scripts/check\.ps1$)'
+        files: '(^Cargo\.|^crates/|(^|/)pyproject\.toml$|^uv\.lock|\.pyi?$|^scripts/check\.ps1$)'
