@@ -41,7 +41,7 @@ if (-not $SkipBuild) {
 }
 
 Invoke-Step 'python import smoke' { uv run --locked python -c "from game_python import new_game; new_game(5)" }
-Invoke-Step 'ruff check' { uv run --locked ruff check tests/python game_python.pyi examples }
-Invoke-Step 'ruff format' { uv run --locked ruff format --check tests/python game_python.pyi examples }
+Invoke-Step 'ruff check' { uv run --locked ruff check tests/python game_python.pyi examples packages/research }
+Invoke-Step 'ruff format' { uv run --locked ruff format --check tests/python game_python.pyi examples packages/research }
 Invoke-Step 'pyright' { uv run --locked pyright }
 Invoke-Step 'pytest' { uv run --locked pytest @pytestArgs }
