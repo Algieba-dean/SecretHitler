@@ -427,6 +427,19 @@ def test_verify_judgment_isolation_passes_clean_group_b_and_group_a() -> None:
     assert report_a.checked_seats == 5
 
 
+def test_verify_judgment_isolation_allows_group_b_periodic_snapshot_protocol() -> None:
+    import game_python
+
+    game, _policy_seed, anomaly = game_python.run_random(
+        players=5, group="B", seed=31, policy_seed=17, max_steps=40
+    )
+    assert anomaly is not None or game.position() >= 32
+    report = research.verify_judgment_isolation(game.record(), [])
+    assert report.ok is True
+    assert report.checked_positions == game.position() + 1
+    assert report.checked_seats == 5
+
+
 def test_verify_judgment_isolation_detects_tampered_observation_and_future_public_id() -> (
     None
 ):
