@@ -113,3 +113,36 @@ def fifth_hand(win: bool) -> Game:
         if chancellor:
             advance(game, chancellor, {"Discard": RED})
     return game
+
+
+def make_protocol(
+    *,
+    nomination_rounds: int = 2,
+    voting_rounds: int = 4,
+    executive_rounds: int = 4,
+    legislation_spectator_rounds: int = 1,
+    max_messages_per_phase: int | None = None,
+    **category_overrides: bool,
+) -> dict[str, Any]:
+    categories = {
+        "policy_claim": True,
+        "power_claim": True,
+        "identity_claim": True,
+        "trust": True,
+        "challenge": True,
+        "deck_estimate": True,
+        "stance": True,
+        "proposal": True,
+        "inquiry": True,
+        "retract": True,
+    }
+    categories.update(category_overrides)
+    return {
+        "version": 1,
+        "nomination_rounds": nomination_rounds,
+        "voting_rounds": voting_rounds,
+        "executive_rounds": executive_rounds,
+        "legislation_spectator_rounds": legislation_spectator_rounds,
+        "enabled_categories": categories,
+        "max_messages_per_phase": max_messages_per_phase,
+    }
