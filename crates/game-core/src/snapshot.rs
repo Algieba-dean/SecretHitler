@@ -1,8 +1,22 @@
-use crate::{Action, Error, Game, Group, Opening, Policy, Seat, legislation::ShuffleSource};
+use crate::{
+    Action, Error, Game, Group, Opening, Policy, Protocol, Seat, legislation::ShuffleSource,
+};
 use serde::{Deserialize, Serialize, de::Error as _};
 use serde_json::Value;
 
-const VERSION: u32 = 1;
+pub(crate) const GROUP_A_VERSION: u32 = 1;
+pub(crate) const GROUP_B_VERSION: u32 = 2;
+
+pub(crate) fn valid_version_envelope(
+    version: u32,
+    group: Group,
+    protocol: Option<Protocol>,
+) -> bool {
+    matches!(
+        (version, group, protocol),
+        (GROUP_A_VERSION, Group::A, None) | (GROUP_B_VERSION, Group::B, Some(_))
+    )
+}
 
 /// Omniscient checkpoint. Keep this with the controller, away from strategies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -10,6 +24,8 @@ pub struct Snapshot {
     version: u32,
     rules: u32,
     group: Group,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
     position: usize,
     game: Game,
 }
@@ -27,10 +43,15 @@ impl Game {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let (version, group, protocol) = match &self.comm {
+            None => (GROUP_A_VERSION, Group::A, None),
+            Some(comm) => (GROUP_B_VERSION, Group::B, Some(comm.protocol)),
+        };
         Snapshot {
-            version: VERSION,
+            version,
             rules: 1,
-            group: Group::A,
+            group,
+            protocol,
             position: self.position(),
             game: self.fork(),
         }
@@ -53,6 +74,8 @@ struct SnapshotEnvelope {
     version: u32,
     rules: u32,
     group: Group,
+    #[serde(default)]
+    protocol: Option<Protocol>,
     position: usize,
     game: Prefix,
 }
@@ -70,8 +93,7 @@ impl<'de> Deserialize<'de> for Snapshot {
         let wire = Value::deserialize(deserializer)?;
         let inputs = SnapshotEnvelope::deserialize(&wire).map_err(D::Error::custom)?;
         let prefix = inputs.game;
-        if inputs.version != VERSION
-            || inputs.group != Group::A
+        if !valid_version_envelope(inputs.version, inputs.group, inputs.protocol)
             || inputs.position != prefix.actions.len()
         {
             return Err(D::Error::custom(format!(
@@ -84,7 +106,7 @@ impl<'de> Deserialize<'de> for Snapshot {
             inputs.group,
             prefix.seed,
             prefix.opening,
-            None,
+            inputs.protocol,
         )
         .map_err(|_| D::Error::custom("snapshot position 0: invalid snapshot configuration"))?;
         let mut orders = prefix.shuffles.into_iter();
@@ -111,6 +133,7 @@ impl<'de> Deserialize<'de> for Snapshot {
             version: inputs.version,
             rules: inputs.rules,
             group: inputs.group,
+            protocol: inputs.protocol,
             position: inputs.position,
             game,
         };

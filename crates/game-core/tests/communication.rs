@@ -449,8 +449,10 @@ fn public_id_never_advances_on_private_events_and_counters_advance_on_public_tra
     assert_eq!(d.direction, None);
     assert_eq!(d.speaker, None);
 
-    // Group B must not emit a corrupt Group A version: 1 record
-    assert!(g.record().is_err());
+    // Group B emits a version: 2 record that replays back to the exact state
+    let record = g.record().unwrap();
+    let replayed = Replay::load(&record).unwrap().at(g.position()).unwrap();
+    assert_eq!(replayed.observe(Seat(0)), g.observe(Seat(0)));
 
     // Exhaustive check that Phase stays at exactly 8 variants
     let _phase_check = |p: Phase| match p {

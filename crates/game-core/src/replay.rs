@@ -1,6 +1,7 @@
 use crate::{
-    Action, Error, Event, Game, Group, Opening, Outcome, Policy, Seat, Snapshot,
+    Action, Error, Event, Game, Group, Opening, Outcome, Policy, Protocol, Seat, Snapshot,
     legislation::ShuffleSource,
+    snapshot::{GROUP_A_VERSION, GROUP_B_VERSION, valid_version_envelope},
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,8 @@ struct Header {
     version: u32,
     rules: u32,
     group: Group,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
     seed: u64,
     opening: Opening,
     length: usize,
@@ -37,15 +40,15 @@ struct Header {
 
 impl Header {
     fn start(&self) -> Result<Game, ReplayError> {
-        if self.group != Group::A {
-            return Err(error(0, "incompatible group for version 1 record"));
+        if !valid_version_envelope(self.version, self.group, self.protocol) {
+            return Err(error(0, "incompatible version, group, or protocol"));
         }
         Game::from_opening(
             self.rules,
             self.group,
             self.seed,
             self.opening.clone(),
-            None,
+            self.protocol,
         )
         .map_err(|_| error(0, "incompatible or invalid opening"))
     }
@@ -56,6 +59,10 @@ struct Frame<'a> {
     position: usize,
     seat: Seat,
     action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    election: Option<u32>,
     events: Vec<&'a [Event]>,
     outcome: Option<Outcome>,
     shuffle: Option<&'a [Policy]>,
@@ -78,10 +85,16 @@ impl Game {
     fn frame(&self, lengths: Vec<usize>, index: usize) -> Frame<'_> {
         let position = self.position();
         let (seat, action) = self.actions[position - 1];
+        let (public_id, election) = match self.public.discussion.as_ref() {
+            Some(d) => (Some(d.public_id), Some(d.election)),
+            None => (None, None),
+        };
         Frame {
             position,
             seat,
             action,
+            public_id,
+            election,
             snapshot: position
                 .is_multiple_of(SNAPSHOT_INTERVAL)
                 .then(|| self.snapshot()),
@@ -98,14 +111,16 @@ impl Game {
 
     /// Omniscient UTF-8 JSON Lines. Only build these on demand.
     pub fn record(&self) -> Result<String, ReplayError> {
-        if self.comm.is_some() {
-            return Err(error(0, "group B replay not supported yet"));
-        }
+        let (version, group, protocol) = match &self.comm {
+            None => (GROUP_A_VERSION, Group::A, None),
+            Some(comm) => (GROUP_B_VERSION, Group::B, Some(comm.protocol)),
+        };
         let header = Header {
             kind: "full".into(),
-            version: 1,
+            version,
             rules: 1,
-            group: Group::A,
+            group,
+            protocol,
             seed: self.seed,
             opening: self.opening.clone(),
             length: self.position(),
@@ -185,7 +200,10 @@ impl Replay {
         let first = lines.next().unwrap_or_default();
         let header: Header = serde_json::from_str(first)
             .map_err(|_| error(0, "invalid header or non-replayable summary"))?;
-        if header.kind != "full" || header.version != 1 || encode(0, &header)? != first {
+        if header.kind != "full"
+            || !valid_version_envelope(header.version, header.group, header.protocol)
+            || encode(0, &header)? != first
+        {
             return Err(error(0, "incompatible record"));
         }
         let mut game = header.start()?;
