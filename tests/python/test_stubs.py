@@ -39,6 +39,12 @@ def test_nullable_parameters_accept_explicit_none() -> None:
     assert compact["anomalies"] == {}
     assert set(compact["results"]) == {"0", "1"}
 
+    compact_b = game_python.run_batch(
+        players=5, games=1, workers=None, group="B", protocol=None
+    )
+    assert compact_b["anomalies"] == {}
+    assert set(compact_b["results"]) == {"0"}
+
     keyed = game_python.run_batch(
         {
             "a": {
@@ -47,9 +53,18 @@ def test_nullable_parameters_accept_explicit_none() -> None:
                 "opening": None,
                 "policy_seed": None,
                 "max_steps": None,
-            }
+            },
+            "b": {
+                "players": 5,
+                "group": "B",
+                "protocol": None,
+                "seed": None,
+                "opening": None,
+                "policy_seed": None,
+                "max_steps": None,
+            },
         },
         workers=None,
     )
     assert keyed["anomalies"] == {}
-    assert set(keyed["results"]) == {"a"}
+    assert set(keyed["results"]) == {"a", "b"}

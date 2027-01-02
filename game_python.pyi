@@ -12,7 +12,13 @@ def run_batch(
 ) -> dict[str, Any]: ...
 @overload
 def run_batch(
-    *, players: int, games: int, workers: int | None = ..., mode: RecordMode = ...
+    *,
+    players: int,
+    games: int,
+    workers: int | None = ...,
+    mode: RecordMode = ...,
+    group: GroupName = ...,
+    protocol: dict[str, Any] | None = ...,
 ) -> dict[str, Any]: ...
 
 class Replay:
