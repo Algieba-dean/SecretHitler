@@ -1,6 +1,6 @@
 import pytest
 
-from game_python import Game, new_game
+from game_python import Game, new_game, restore
 
 
 def enact_red(game: Game, n: int, p: int, c: int):
@@ -94,6 +94,17 @@ def test_special_election_allows_previous_chancellor_as_president(n: int):
     with pytest.raises(ValueError, match="^IllegalAction$"):
         game.step(3, {"Nominate": 1})
     game.step(3, {"Nominate": 4})
-    for s in range(n):
+    game.step(0, {"Vote": "No"})
+    resumed = restore(game.snapshot())
+    alternate = resumed.fork()
+    for s in range(1, n):
         game.step(s, {"Vote": "No"})
-    assert game.observe(2)["public"]["president"] == 2
+        resumed.step(s, {"Vote": "No"})
+        alternate.step(s, {"Vote": "Yes"})
+    assert alternate.observe(3)["public"]["phase"] == "PresidentDiscard"
+    for seat in (3, 4):
+        alternate.step(seat, {"Discard": "Fascist"})
+    for s in range(n):
+        assert resumed.observe(s) == game.observe(s)
+    for branch in (game, resumed, alternate):
+        assert branch.observe(2)["public"]["president"] == 2
