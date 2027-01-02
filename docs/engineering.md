@@ -9,6 +9,8 @@
 - [本地实验与对局分析](adr/0003-local-research-data.md)
 - [单局、批量模拟和 Python 绑定的边界](adr/0004-simulation-boundaries.md)
 - [可变状态、显式分叉与随机输入](adr/0005-mutable-state-explicit-forks.md)
+- [用顺序讨论圈与圈末行动子步调度公开交流](adr/0006-discussion-scheduling.md)
+- [在内核集成因子化结构化交流并旁路记录模型判断](adr/0007-communication-architecture.md)
 
 ## 模块与工具
 
