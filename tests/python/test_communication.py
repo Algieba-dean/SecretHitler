@@ -63,22 +63,36 @@ def _speak_round(
                 assert opts["refuse"] is True
                 assert opts["in_claim_window"] is False
                 assert opts["deck_estimate_range"] == [0, 6]
-                assert opts["reply_to_ids"] == []
-                assert opts["supersedes_ids"] == []
+                assert opts["trust_range"] == [-100, 100]
+                assert opts["referenceable_public_id_max"] == prev_id
+                expected_reply = [
+                    ev["Spoken"]["public_id"]
+                    for ev in obs["history"]
+                    if isinstance(ev, dict) and "Spoken" in ev
+                ]
+                expected_own = [
+                    ev["Spoken"]["public_id"]
+                    for ev in obs["history"]
+                    if isinstance(ev, dict)
+                    and "Spoken" in ev
+                    and ev["Spoken"]["seat"] == seat
+                ]
+                assert opts["reply_to_ids"] == expected_reply
+                assert opts["supersedes_ids"] == expected_own
             else:
                 assert obs.get("speech_options") is None
                 with pytest.raises(ValueError, match="^IllegalAction$"):
                     game.step(other, {"Speak": speech})
-        # Reject non-None references in #45
+        # Reject future unpublished references
         with pytest.raises(ValueError, match="^IllegalAction$"):
             game.step(
                 seat,
-                {"Speak": {"body": body, "reply_to": prev_id, "supersedes": None}},
+                {"Speak": {"body": body, "reply_to": prev_id + 1, "supersedes": None}},
             )
         with pytest.raises(ValueError, match="^IllegalAction$"):
             game.step(
                 seat,
-                {"Speak": {"body": body, "reply_to": None, "supersedes": prev_id}},
+                {"Speak": {"body": body, "reply_to": None, "supersedes": prev_id + 1}},
             )
         obs = game.step(seat, {"Speak": speech})
         assert obs["public"]["discussion"]["public_id"] == prev_id + 1
@@ -368,7 +382,20 @@ def test_group_b_voting_window_rounds_and_zero_leakage() -> None:
         gx.step(seat, {"Speak": speech})
         gy.step(seat, {"Speak": speech})
     assert voted_opts is not None
-    assert voted_opts == unvoted_opts
+    assert unvoted_opts is not None
+    for field in (
+        "silence",
+        "refuse",
+        "in_claim_window",
+        "enabled_categories",
+        "claimable_legislations",
+        "claimable_powers",
+        "deck_estimate_range",
+        "trust_range",
+        "living_targets",
+        "all_targets",
+    ):
+        assert voted_opts[field] == unvoted_opts[field]
 
     # Final round removes Wait; already-voted player rejected with IllegalAction & zero side effects
     obs_x_before = gx.observe(observer)
@@ -719,7 +746,16 @@ def test_group_b_factual_claims_validation_and_lies() -> None:
     assert s3_opts["in_claim_window"] is False
     assert s3_opts["claimable_legislations"] == []
     assert s3_opts["claimable_powers"] == []
-    assert s3_opts["enabled_categories"] == ["IdentityClaim", "DeckEstimate"]
+    assert s3_opts["enabled_categories"] == [
+        "IdentityClaim",
+        "DeckEstimate",
+        "Trust",
+        "Challenge",
+        "Stance",
+        "Proposal",
+        "Inquiry",
+        "Retract",
+    ]
     assert s3_opts["all_targets"] == list(range(7))
     assert s3_opts["living_targets"] == list(range(7))
 
@@ -760,6 +796,12 @@ def test_group_b_factual_claims_validation_and_lies() -> None:
         "PowerClaim",
         "IdentityClaim",
         "DeckEstimate",
+        "Trust",
+        "Challenge",
+        "Stance",
+        "Proposal",
+        "Inquiry",
+        "Retract",
     ]
     assert s1_opts["claimable_powers"] == [
         {"Investigate": {"public_id": inv_pub_id, "election": 2, "target": 3}}
@@ -1023,3 +1065,285 @@ def test_group_b_factual_claims_zero_leakage_and_ablations() -> None:
         assert s1_opts["refuse"] is True
         g.step(1, _speech("Refuse"))
         g.step(2, _speech("Silence"))
+
+
+def test_group_b_relational_messages_envelopes_and_strict_inputs() -> None:
+    class IntSub(int):
+        pass
+
+    opening = {
+        "roles": ["Hitler", "Fascist", "Liberal", "Liberal", "Liberal"],
+        "deck": ["Liberal"] * 6 + ["Fascist"] * 11,
+        "president": 0,
+    }
+    g = new_game(
+        5,
+        group="B",
+        rules=1,
+        seed=7,
+        opening=opening,
+        protocol=_protocol(nomination_rounds=2, voting_rounds=1, executive_rounds=1),
+    )
+    g.step(0, {"ChooseDirection": "Clockwise"})
+    opts = g.observe(1)["speech_options"]
+    assert opts["trust_range"] == [-100, 100]
+    assert opts["referenceable_public_id_max"] == 1
+    assert opts["reply_to_ids"] == []
+    assert opts["supersedes_ids"] == []
+
+    snap = g.observe(1)
+    # InvalidInput: float, bool, int subclass, i8 overflow, Peek in Proposal, free text, private channel, unknown fields
+    for bad_input in (
+        _speech({"Trust": {"target": 0, "score": 10.0}}),
+        _speech({"Trust": {"target": 0, "score": True}}),
+        _speech({"Trust": {"target": 0, "score": IntSub(5)}}),
+        _speech({"Trust": {"target": 0, "score": 128}}),
+        _speech({"Trust": {"target": 0, "score": -129}}),
+        _speech({"Proposal": {"kind": "Commit", "target_action": "Peek"}}),
+        _speech("hello free text"),
+        {
+            "Speak": {
+                "body": "Silence",
+                "reply_to": None,
+                "supersedes": None,
+                "channel": "private",
+            }
+        },
+        {
+            "Speak": {
+                "body": "Silence",
+                "reply_to": None,
+                "supersedes": None,
+                "extra": 1,
+            }
+        },
+    ):
+        with pytest.raises(ValueError, match="^InvalidInput$"):
+            g.step(1, bad_input)
+        assert g.observe(1) == snap
+
+    # IllegalAction: out-of-range trust, VoteIntent outside Voting, invalid refs, non-speech Retract/reply_to/supersedes
+    for bad_action in (
+        _speech({"Trust": {"target": 0, "score": -101}}),
+        _speech({"Trust": {"target": 0, "score": 101}}),
+        _speech({"Stance": {"VoteIntent": {"ballot": "Yes"}}}),
+        _speech(
+            {
+                "Proposal": {
+                    "kind": "Commit",
+                    "target_action": {
+                        "Vote": {"president": 0, "chancellor": 0, "ballot": "Yes"}
+                    },
+                }
+            }
+        ),
+        _speech(
+            {
+                "Challenge": {
+                    "kind": "QuestionClaim",
+                    "target": 0,
+                    "reference": None,
+                    "secondary_reference": None,
+                }
+            }
+        ),
+        _speech(
+            {
+                "Challenge": {
+                    "kind": "Contradiction",
+                    "target": 0,
+                    "reference": 1,
+                    "secondary_reference": 1,
+                }
+            }
+        ),
+        _speech({"Retract": {"target_public_id": 1}}),
+        {"Speak": {"body": "Refuse", "reply_to": 1, "supersedes": None}},
+        {"Speak": {"body": "Silence", "reply_to": None, "supersedes": 1}},
+    ):
+        with pytest.raises(ValueError, match="^IllegalAction$"):
+            g.step(1, bad_action)
+        assert g.observe(1) == snap
+
+    # Valid Trust boundaries (-100, 0, 100), Proposal, Inquiry
+    g.step(1, _speech({"Trust": {"target": 0, "score": -100}}))
+    msg1_id = g.observe(0)["public"]["discussion"]["public_id"]
+    assert msg1_id == 2
+    g.step(2, _speech({"Trust": {"target": 0, "score": 0}}))
+    g.step(3, _speech({"Trust": {"target": 0, "score": 100}}))
+    g.step(
+        4,
+        _speech(
+            {
+                "Proposal": {
+                    "kind": {"Suggest": {"to": 0}},
+                    "target_action": {"Nominate": 2},
+                }
+            }
+        ),
+    )
+    g.step(0, _speech({"Inquiry": {"target": 1, "topic": "Identity"}}))
+    inq_id = g.observe(0)["public"]["discussion"]["public_id"]
+
+    # Round 2: Seat 1 cannot retract another seat's msg, CAN reply-Refuse inquiry,
+    # CAN QuestionClaim & Contradiction, and CAN retract own msg preserving history
+    g.step(0, "Wait")
+    s1_opts = g.observe(1)["speech_options"]
+    assert s1_opts["supersedes_ids"] == [msg1_id]
+    assert "Retract" in s1_opts["enabled_categories"]
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(1, _speech({"Retract": {"target_public_id": inq_id}}))
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(
+            1,
+            {"Speak": {"body": "Silence", "reply_to": None, "supersedes": inq_id}},
+        )
+
+    retract = {
+        "body": {"Retract": {"target_public_id": msg1_id}},
+        "reply_to": inq_id,
+        "supersedes": msg1_id,
+    }
+    g.step(1, {"Speak": retract})
+    hist = g.observe(0)["history"]
+    assert any(
+        isinstance(e, dict)
+        and "Spoken" in e
+        and e["Spoken"]["public_id"] == msg1_id
+        and e["Spoken"]["speech"]["body"] == {"Trust": {"target": 0, "score": -100}}
+        for e in hist
+    )
+    assert hist[-1]["Spoken"]["speech"] == retract
+
+    # Enter Voting: VoteIntent allowed and does not constrain actual vote
+    g.step(
+        2,
+        _speech(
+            {
+                "Challenge": {
+                    "kind": "Contradiction",
+                    "target": 1,
+                    "reference": 1,
+                    "secondary_reference": msg1_id,
+                }
+            }
+        ),
+    )
+    g.step(
+        3,
+        _speech(
+            {
+                "Stance": {"Candidate": {"target": 2, "support": True}},
+            }
+        ),
+    )
+    g.step(
+        4,
+        _speech(
+            {
+                "Stance": {
+                    "Government": {"president": 0, "chancellor": 1, "support": False}
+                },
+            }
+        ),
+    )
+    g.step(
+        0,
+        {"Speak": {"body": "Refuse", "reply_to": inq_id, "supersedes": None}},
+    )
+    g.step(0, {"Nominate": 1})
+    g.step(0, {"ChooseDirection": "Clockwise"})
+    g.step(1, _speech({"Stance": {"VoteIntent": {"ballot": "No"}}}))
+    _speak_round(g, [2, 3, 4, 0], "Silence")
+    assert g.legal_actions(1) == [{"Vote": "Yes"}, {"Vote": "No"}]
+    g.step(1, {"Vote": "Yes"})
+
+
+def test_group_b_max_messages_per_phase_and_full_ten_category_ablation() -> None:
+    opening = {
+        "roles": ["Hitler", "Fascist", "Liberal", "Liberal", "Liberal"],
+        "deck": ["Liberal"] * 6 + ["Fascist"] * 11,
+        "president": 0,
+    }
+    # Cap of 1 substantive message per phase
+    gc = new_game(
+        5,
+        group="B",
+        seed=7,
+        opening=opening,
+        protocol=_protocol(
+            nomination_rounds=2, voting_rounds=1, max_messages_per_phase=1
+        ),
+    )
+    gc.step(0, {"ChooseDirection": "Clockwise"})
+    gc.step(1, _speech("Silence"))
+    gc.step(2, _speech("Refuse"))
+    gc.step(3, _speech({"Trust": {"target": 0, "score": 10}}))
+    opts = gc.observe(4)["speech_options"]
+    assert opts["enabled_categories"] == []
+    assert opts["silence"] is True
+    assert opts["refuse"] is True
+    snap = gc.observe(4)
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        gc.step(4, _speech({"DeckEstimate": {"liberal_remaining": 3}}))
+    assert gc.observe(4) == snap
+    gc.step(4, _speech("Refuse"))
+    gc.step(0, _speech("Silence"))
+    gc.step(0, "Wait")
+    # Still capped in Round 2 of Nomination
+    assert gc.observe(1)["speech_options"]["enabled_categories"] == []
+    _speak_round(gc, [1, 2, 3, 4, 0], "Silence")
+    gc.step(0, {"Nominate": 1})
+    gc.step(0, {"ChooseDirection": "Clockwise"})
+    # Reset in Voting
+    assert "Trust" in gc.observe(1)["speech_options"]["enabled_categories"]
+
+    # Disable all 10 categories individually + all 10 simultaneously
+    all_keys = (
+        "policy_claim",
+        "power_claim",
+        "identity_claim",
+        "trust",
+        "challenge",
+        "deck_estimate",
+        "stance",
+        "proposal",
+        "inquiry",
+        "retract",
+    )
+    key_to_cat = {
+        "policy_claim": "PolicyClaim",
+        "power_claim": "PowerClaim",
+        "identity_claim": "IdentityClaim",
+        "trust": "Trust",
+        "challenge": "Challenge",
+        "deck_estimate": "DeckEstimate",
+        "stance": "Stance",
+        "proposal": "Proposal",
+        "inquiry": "Inquiry",
+        "retract": "Retract",
+    }
+    cases: list[dict[str, bool]] = [{k: False} for k in all_keys] + [
+        {k: False for k in all_keys}
+    ]
+    for overrides in cases:
+        ga = new_game(
+            5,
+            group="B",
+            seed=7,
+            opening=opening,
+            protocol=_protocol(nomination_rounds=1, voting_rounds=1, **overrides),
+        )
+        ga.step(0, {"ChooseDirection": "Clockwise"})
+        s1_opts = ga.observe(1)["speech_options"]
+        assert s1_opts["silence"] is True
+        assert s1_opts["refuse"] is True
+        for k in overrides:
+            assert key_to_cat[k] not in s1_opts["enabled_categories"]
+        if len(overrides) == 10:
+            assert s1_opts["enabled_categories"] == []
+            with pytest.raises(ValueError, match="^IllegalAction$"):
+                ga.step(1, _speech({"Trust": {"target": 0, "score": 0}}))
+        ga.step(1, _speech("Refuse"))
+        _speak_round(ga, [2, 3, 4, 0], "Silence")
+        ga.step(0, {"Nominate": 1})

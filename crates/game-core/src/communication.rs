@@ -183,6 +183,61 @@ pub enum SpeechCategory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StanceBody {
+    Candidate {
+        target: Seat,
+        support: bool,
+    },
+    Government {
+        president: Seat,
+        chancellor: Seat,
+        support: bool,
+    },
+    VoteIntent {
+        ballot: Ballot,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalKind {
+    Suggest { to: Seat },
+    Commit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposedAction {
+    Nominate(Seat),
+    Vote {
+        president: Seat,
+        chancellor: Seat,
+        ballot: Ballot,
+    },
+    Investigate(Seat),
+    SpecialElection(Seat),
+    Execute(Seat),
+    RequestVeto,
+    AcceptVeto,
+    RejectVeto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChallengeKind {
+    Accuse,
+    Defend,
+    QuestionClaim,
+    Contradiction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InquiryTopic {
+    PolicyClaim,
+    PowerClaim,
+    Identity,
+    VoteReason,
+    ActionPlan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeechBody {
     Silence,
     Refuse,
@@ -198,6 +253,28 @@ pub enum SpeechBody {
     },
     DeckEstimate {
         liberal_remaining: u8,
+    },
+    Trust {
+        target: Seat,
+        score: i8,
+    },
+    Stance(StanceBody),
+    Proposal {
+        kind: ProposalKind,
+        target_action: ProposedAction,
+    },
+    Inquiry {
+        target: Seat,
+        topic: InquiryTopic,
+    },
+    Challenge {
+        kind: ChallengeKind,
+        target: Seat,
+        reference: Option<u64>,
+        secondary_reference: Option<u64>,
+    },
+    Retract {
+        target_public_id: u64,
     },
 }
 
@@ -238,8 +315,10 @@ pub struct SpeechOptions {
     pub claimable_legislations: Vec<ClaimableLegislation>,
     pub claimable_powers: Vec<ClaimablePower>,
     pub deck_estimate_range: (u8, u8),
+    pub trust_range: (i8, i8),
     pub living_targets: Vec<Seat>,
     pub all_targets: Vec<Seat>,
+    pub referenceable_public_id_max: u64,
     pub reply_to_ids: Vec<u64>,
     pub supersedes_ids: Vec<u64>,
 }
@@ -279,6 +358,12 @@ pub(crate) enum SpeakContext {
     LegislationSpectator,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SpokenRef {
+    pub(crate) public_id: u64,
+    pub(crate) seat: Seat,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CommunicationState {
     pub(crate) protocol: Protocol,
@@ -288,6 +373,10 @@ pub(crate) struct CommunicationState {
     pub(crate) pending_power: Option<Power>,
     pub(crate) legislation_records: Vec<PublicLegislationRecord>,
     pub(crate) power_records: Vec<PublicPowerRecord>,
+    #[serde(default)]
+    pub(crate) spoken_messages: Vec<SpokenRef>,
+    #[serde(default)]
+    pub(crate) phase_message_count: u32,
 }
 
 impl CommunicationState {
@@ -300,7 +389,15 @@ impl CommunicationState {
             pending_power: None,
             legislation_records: Vec::new(),
             power_records: Vec::new(),
+            spoken_messages: Vec::new(),
+            phase_message_count: 0,
         }
+    }
+
+    pub(crate) fn cap_reached(&self) -> bool {
+        self.protocol
+            .max_messages_per_phase
+            .is_some_and(|cap| self.phase_message_count >= cap)
     }
 }
 
@@ -312,6 +409,8 @@ fn max_liberals(role: ClaimRole) -> u8 {
 }
 
 const DECK_ESTIMATE_MAX: u8 = 6;
+const TRUST_MIN: i8 = -100;
+const TRUST_MAX: i8 = 100;
 
 fn build_speaker_queue(
     players: u8,
@@ -459,8 +558,9 @@ impl Game {
         }
         let in_claim_window = d.subphase == DiscussionSubphase::Claim;
         let cats = comm.protocol.enabled_categories;
+        let cap_reached = comm.cap_reached();
 
-        let claimable_legislations = if cats.policy_claim {
+        let claimable_legislations = if !cap_reached && cats.policy_claim {
             comm.legislation_records
                 .iter()
                 .filter_map(|rec| {
@@ -488,7 +588,7 @@ impl Game {
             Vec::new()
         };
 
-        let claimable_powers = if !in_claim_window && cats.power_claim {
+        let claimable_powers = if !cap_reached && !in_claim_window && cats.power_claim {
             comm.power_records
                 .iter()
                 .filter_map(|rec| match *rec {
@@ -517,19 +617,47 @@ impl Game {
             Vec::new()
         };
 
+        let reply_to_ids: Vec<u64> = comm.spoken_messages.iter().map(|m| m.public_id).collect();
+        let supersedes_ids: Vec<u64> = comm
+            .spoken_messages
+            .iter()
+            .filter(|m| m.seat == seat)
+            .map(|m| m.public_id)
+            .collect();
+
         let mut enabled_categories = Vec::new();
-        if cats.policy_claim && !claimable_legislations.is_empty() {
-            enabled_categories.push(SpeechCategory::PolicyClaim);
-        }
-        if !in_claim_window {
-            if cats.power_claim && !claimable_powers.is_empty() {
-                enabled_categories.push(SpeechCategory::PowerClaim);
+        if !cap_reached {
+            if cats.policy_claim && !claimable_legislations.is_empty() {
+                enabled_categories.push(SpeechCategory::PolicyClaim);
             }
-            if cats.identity_claim {
-                enabled_categories.push(SpeechCategory::IdentityClaim);
-            }
-            if cats.deck_estimate {
-                enabled_categories.push(SpeechCategory::DeckEstimate);
+            if !in_claim_window {
+                if cats.power_claim && !claimable_powers.is_empty() {
+                    enabled_categories.push(SpeechCategory::PowerClaim);
+                }
+                if cats.identity_claim {
+                    enabled_categories.push(SpeechCategory::IdentityClaim);
+                }
+                if cats.deck_estimate {
+                    enabled_categories.push(SpeechCategory::DeckEstimate);
+                }
+                if cats.trust {
+                    enabled_categories.push(SpeechCategory::Trust);
+                }
+                if cats.challenge {
+                    enabled_categories.push(SpeechCategory::Challenge);
+                }
+                if cats.stance {
+                    enabled_categories.push(SpeechCategory::Stance);
+                }
+                if cats.proposal {
+                    enabled_categories.push(SpeechCategory::Proposal);
+                }
+                if cats.inquiry {
+                    enabled_categories.push(SpeechCategory::Inquiry);
+                }
+                if cats.retract && !supersedes_ids.is_empty() {
+                    enabled_categories.push(SpeechCategory::Retract);
+                }
             }
         }
 
@@ -553,26 +681,44 @@ impl Game {
             claimable_legislations,
             claimable_powers,
             deck_estimate_range: (0, DECK_ESTIMATE_MAX),
+            trust_range: (TRUST_MIN, TRUST_MAX),
             living_targets,
             all_targets,
-            reply_to_ids: Vec::new(),
-            supersedes_ids: Vec::new(),
+            referenceable_public_id_max: d.public_id,
+            reply_to_ids,
+            supersedes_ids,
         })
     }
 
     pub(crate) fn is_legal_speech(&self, seat: Seat, speech: Speech) -> bool {
-        if speech.reply_to.is_some() || speech.supersedes.is_some() {
-            return false;
-        }
         let Some(opts) = self.speech_options(seat) else {
             return false;
         };
         let (Some(comm), Some(d)) = (&self.comm, &self.public.discussion) else {
             return false;
         };
+        if let Some(id) = speech.reply_to
+            && !comm.spoken_messages.iter().any(|m| m.public_id == id)
+        {
+            return false;
+        }
+        if let Some(id) = speech.supersedes
+            && !comm
+                .spoken_messages
+                .iter()
+                .any(|m| m.public_id == id && m.seat == seat)
+        {
+            return false;
+        }
         let cats = comm.protocol.enabled_categories;
+        if matches!(speech.body, SpeechBody::Silence | SpeechBody::Refuse) {
+            return true;
+        }
+        if comm.cap_reached() {
+            return false;
+        }
         match speech.body {
-            SpeechBody::Silence | SpeechBody::Refuse => true,
+            SpeechBody::Silence | SpeechBody::Refuse => unreachable!(),
             SpeechBody::PolicyClaim {
                 legislation_id,
                 role,
@@ -629,7 +775,102 @@ impl Game {
                     && cats.deck_estimate
                     && liberal_remaining <= DECK_ESTIMATE_MAX
             }
+            SpeechBody::Trust { target, score } => {
+                !opts.in_claim_window
+                    && cats.trust
+                    && target.0 < self.public.players
+                    && (TRUST_MIN..=TRUST_MAX).contains(&score)
+            }
+            SpeechBody::Stance(body) => {
+                if opts.in_claim_window || !cats.stance {
+                    return false;
+                }
+                match body {
+                    StanceBody::Candidate { target, .. } => {
+                        target.0 < self.public.players && !self.public.executed.contains(&target)
+                    }
+                    StanceBody::Government {
+                        president,
+                        chancellor,
+                        ..
+                    } => {
+                        president.0 < self.public.players
+                            && chancellor.0 < self.public.players
+                            && president != chancellor
+                    }
+                    StanceBody::VoteIntent { .. } => matches!(self.public.phase, Phase::Voting(_)),
+                }
+            }
+            SpeechBody::Proposal {
+                kind,
+                target_action,
+            } => {
+                if opts.in_claim_window || !cats.proposal {
+                    return false;
+                }
+                let kind_ok = match kind {
+                    ProposalKind::Suggest { to } => self.is_living(to),
+                    ProposalKind::Commit => true,
+                };
+                let action_ok = match target_action {
+                    ProposedAction::Nominate(s)
+                    | ProposedAction::Investigate(s)
+                    | ProposedAction::SpecialElection(s)
+                    | ProposedAction::Execute(s) => self.is_living(s),
+                    ProposedAction::Vote {
+                        president,
+                        chancellor,
+                        ..
+                    } => {
+                        president.0 < self.public.players
+                            && chancellor.0 < self.public.players
+                            && president != chancellor
+                    }
+                    ProposedAction::RequestVeto
+                    | ProposedAction::AcceptVeto
+                    | ProposedAction::RejectVeto => true,
+                };
+                kind_ok && action_ok
+            }
+            SpeechBody::Inquiry { target, .. } => {
+                !opts.in_claim_window && cats.inquiry && self.is_living(target)
+            }
+            SpeechBody::Challenge {
+                kind,
+                target,
+                reference,
+                secondary_reference,
+            } => {
+                if opts.in_claim_window || !cats.challenge || target.0 >= self.public.players {
+                    return false;
+                }
+                let valid_id = |id: u64| id >= 1 && id <= d.public_id;
+                if reference.is_some_and(|id| !valid_id(id))
+                    || secondary_reference.is_some_and(|id| !valid_id(id))
+                {
+                    return false;
+                }
+                match kind {
+                    ChallengeKind::Accuse | ChallengeKind::Defend => true,
+                    ChallengeKind::QuestionClaim => reference.is_some(),
+                    ChallengeKind::Contradiction => {
+                        matches!((reference, secondary_reference), (Some(a), Some(b)) if a != b)
+                    }
+                }
+            }
+            SpeechBody::Retract { target_public_id } => {
+                !opts.in_claim_window
+                    && cats.retract
+                    && comm
+                        .spoken_messages
+                        .iter()
+                        .any(|m| m.public_id == target_public_id && m.seat == seat)
+            }
         }
+    }
+
+    fn is_living(&self, seat: Seat) -> bool {
+        seat.0 < self.public.players && !self.public.executed.contains(&seat)
     }
 
     pub(crate) fn is_legal_action(&self, seat: Seat, action: Action) -> Result<bool, Error> {
@@ -735,6 +976,7 @@ impl Game {
             comm.round_vote_decisions.fill(None);
             comm.pending_power = None;
             comm.speak_context = SpeakContext::Round;
+            comm.phase_message_count = 0;
             d.direction = None;
             d.speaker = None;
             d.claim_role = None;
@@ -780,6 +1022,7 @@ impl Game {
             )
         };
         comm.round_vote_decisions.fill(None);
+        comm.phase_message_count = 0;
         d.claim_role = None;
         if queue.is_empty() {
             d.subphase = DiscussionSubphase::ActOrWait;
@@ -822,6 +1065,7 @@ impl Game {
         comm.round_vote_decisions.fill(None);
         comm.speak_context = SpeakContext::Round;
         comm.pending_power = pending_power;
+        comm.phase_message_count = 0;
     }
 
     pub(crate) fn record_investigate(&mut self, president: Seat, target: Seat) {
@@ -858,6 +1102,10 @@ impl Game {
         });
         let claim_done =
             if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
+                comm.spoken_messages.push(SpokenRef { public_id, seat });
+                if !matches!(speech.body, SpeechBody::Silence | SpeechBody::Refuse) {
+                    comm.phase_message_count += 1;
+                }
                 if d.subphase == DiscussionSubphase::Claim {
                     if !comm.queue.is_empty() {
                         d.speaker = Some(comm.queue.remove(0));
@@ -926,6 +1174,7 @@ impl Game {
             comm.queue.clear();
             comm.round_vote_decisions.fill(None);
             comm.speak_context = SpeakContext::Round;
+            comm.phase_message_count = 0;
         }
     }
 
@@ -940,6 +1189,7 @@ impl Game {
             comm.queue.clear();
             comm.round_vote_decisions.fill(None);
             comm.speak_context = SpeakContext::Round;
+            comm.phase_message_count = 0;
         }
     }
 
@@ -960,6 +1210,7 @@ impl Game {
             comm.round_vote_decisions.fill(None);
             comm.pending_power = None;
             comm.speak_context = SpeakContext::Round;
+            comm.phase_message_count = 0;
             d.subphase = DiscussionSubphase::ActOrWait;
             d.direction = None;
             d.speaker = None;
