@@ -1157,3 +1157,269 @@ def test_execute_ineligibility_and_veto_commitments_with_zero_spectator_rounds()
     assert report.silence.by_phase["Voting"]["ineligible"] == 3
     assert report.silence.by_phase["Executive"]["ineligible"] == 1
     assert "LegislationSpectator" not in report.silence.by_phase
+
+
+def test_supersedes_on_silence_refuse_retract_and_multihop_retraction_correction() -> (
+    None
+):
+    deck = [
+        "Fascist",
+        "Fascist",
+        "Fascist",
+        "Liberal",
+        "Fascist",
+        "Fascist",
+        "Liberal",
+        "Liberal",
+        "Fascist",
+        "Liberal",
+        "Fascist",
+        "Fascist",
+        "Liberal",
+        "Liberal",
+        "Fascist",
+        "Fascist",
+        "Fascist",
+    ]
+    opening = {
+        "president": 0,
+        "roles": ["Liberal", "Fascist", "Hitler", "Liberal", "Liberal"],
+        "deck": deck,
+    }
+    game = game_python.new_game(
+        5,
+        group="B",
+        opening=opening,
+        seed=404,
+        protocol=_protocol(
+            nomination_rounds=5,
+            voting_rounds=1,
+            executive_rounds=1,
+            legislation_spectator_rounds=1,
+        ),
+    )
+
+    def say_round(pres: int, speeches: dict[int, dict[str, Any]]) -> dict[int, int]:
+        ids: dict[int, int] = {}
+        for off in range(1, 6):
+            s = (pres + off) % 5
+            game.step(s, speeches.get(s, _silence()))
+            ids[s] = game.observe(s)["public"]["discussion"]["public_id"]
+        return ids
+
+    game.step(0, {"ChooseDirection": "Clockwise"})
+    # Round 1:
+    # - Seat 1 posts IdentityClaim A (target=0, Liberal)
+    # - Seat 2 posts IdentityClaim X (target=3, Liberal) -> will be superseded by Refuse
+    # - Seat 3 posts IdentityClaim Y (target=4, Liberal) -> will be superseded by Silence
+    # - Seat 4 posts IdentityClaim Z (target=0, Fascist) -> will be retracted WITH supersedes=Z
+    r1 = say_round(
+        0,
+        {
+            1: _speak({"IdentityClaim": {"target": 0, "claim": "Liberal"}}),
+            2: _speak({"IdentityClaim": {"target": 3, "claim": "Liberal"}}),
+            3: _speak({"IdentityClaim": {"target": 4, "claim": "Liberal"}}),
+            4: _speak({"IdentityClaim": {"target": 0, "claim": "Fascist"}}),
+        },
+    )
+    game.step(0, "Wait")
+
+    # Round 2:
+    # - Seat 1 posts B superseding A (same key, changed to Fascist)
+    # - Seat 2 posts Refuse with supersedes=X
+    # - Seat 3 posts Silence with supersedes=Y
+    # - Seat 4 posts Retract(Z) with supersedes=Z
+    r2 = say_round(
+        0,
+        {
+            1: _speak(
+                {"IdentityClaim": {"target": 0, "claim": "Fascist"}},
+                supersedes=r1[1],
+            ),
+            2: _speak("Refuse", supersedes=r1[2]),
+            3: _speak("Silence", supersedes=r1[3]),
+            4: _speak({"Retract": {"target_public_id": r1[4]}}, supersedes=r1[4]),
+        },
+    )
+    game.step(0, "Wait")
+
+    # Round 3:
+    # - Seat 1 posts C superseding B (same key, changed to Hitler)
+    # - Seat 4 posts corrected IdentityClaim on target=0 (Liberal) after retracting Z
+    #   -> MUST NOT be flagged contradictory_claim!
+    r3 = say_round(
+        0,
+        {
+            1: _speak(
+                {"IdentityClaim": {"target": 0, "claim": "Hitler"}},
+                supersedes=r2[1],
+            ),
+            4: _speak({"IdentityClaim": {"target": 0, "claim": "Liberal"}}),
+        },
+    )
+    game.step(0, "Wait")
+
+    # Round 4:
+    # - Seat 1 retracts C (multi-hop chain A -> B -> C; ALL THREE must be "retracted"!)
+    say_round(
+        0,
+        {
+            1: _speak({"Retract": {"target_public_id": r3[1]}}),
+        },
+    )
+    game.step(0, "Wait")
+
+    # Round 5:
+    # - Seat 1 posts corrected IdentityClaim D (target=0, Liberal) with supersedes=C
+    #   -> A, B, C MUST remain "retracted" (never overwritten back to "superseded"!),
+    #   and D MUST NOT be flagged contradictory_claim!
+    say_round(
+        0,
+        {
+            1: _speak(
+                {"IdentityClaim": {"target": 0, "claim": "Liberal"}},
+                supersedes=r3[1],
+            ),
+        },
+    )
+
+    report = research.analyze_game(game.record(), game_id="lineage-fix")
+    cons = report.consistency
+    lineage = cons.lineage_events
+
+    # supersedes recorded for Refuse, Silence, and Retract envelopes
+    assert any(
+        e["action"] == "supersedes"
+        and e["target_public_id"] == r1[2]
+        and e["claim_kind"] == "Refuse"
+        for e in lineage
+    )
+    assert any(
+        e["action"] == "supersedes"
+        and e["target_public_id"] == r1[3]
+        and e["claim_kind"] == "Silence"
+        for e in lineage
+    )
+    assert any(
+        e["action"] == "supersedes"
+        and e["target_public_id"] == r1[4]
+        and e["claim_kind"] == "Retract"
+        for e in lineage
+    )
+
+    # All 4 retracted statements: A, B, C (chain) + Z -> retracted_count == 4
+    # X (superseded by Refuse) + Y (superseded by Silence) -> superseded_count == 2
+    # Corrected claims by Seat 4 (r3[4]) and Seat 1 (D) -> consistent_count == 2
+    # Total statements = A, X, Y, Z, B, C, r3[4], D = 8
+    assert cons.total_statements == 8
+    assert cons.retracted_count == 4
+    assert cons.superseded_count == 2
+    assert cons.revised_claim_count == 0
+    assert cons.consistent_count == 2
+    assert cons.consistency_rate == pytest.approx(2 / 8)
+
+    # Only the two pre-retraction revisions (A->B, B->C) are contradictory_claim;
+    # neither post-retraction correction (Seat 4 or Seat 1) is flagged!
+    contradictions = [e for e in lineage if e["action"] == "contradictory_claim"]
+    assert len(contradictions) == 2
+    assert {e["public_id"] for e in contradictions} == {r2[1], r3[1]}
+
+
+def test_aggregate_faction_coordination_flat_rows_and_win_rate_aggregation() -> None:
+    rec1, judg1 = _run_legislation_with_claims_and_peek()
+    rec2 = _run_stance_commitment_lineage_trust_budget_game()
+
+    agg = research.analyze_games(
+        [
+            research.GameMetricInput(
+                record_text=rec1,
+                judgments=judg1,
+                game_id="g1",
+                cohort="alpha",
+                seat_rotation=0,
+            ),
+            research.GameMetricInput(
+                record_text=rec2,
+                game_id="g2",
+                cohort="beta",
+                seat_rotation=2,
+            ),
+        ]
+    )
+
+    # faction_coordination aggregated in overall and every grouping bucket
+    for bucket in (
+        agg.overall,
+        agg.by_cohort["alpha"],
+        agg.by_cohort["beta"],
+        agg.by_seat_rotation["0"],
+        agg.by_seat_rotation["2"],
+        agg.by_budget_profile["1:1:1"],
+        agg.by_budget_profile["2:2:2"],
+    ):
+        assert "faction_coordination" in bucket
+        assert "liberal" in bucket["faction_coordination"]
+        assert "fascist" in bucket["faction_coordination"]
+    assert agg.by_cohort["beta"]["faction_coordination"]["liberal"][
+        "mutual_positive_trust_rate"
+    ] == pytest.approx(2 / 3)
+    assert (
+        agg.overall["faction_coordination"]["liberal"]["vote_agreement_pairs"]
+        >= agg.by_cohort["beta"]["faction_coordination"]["liberal"][
+            "vote_agreement_pairs"
+        ]
+    )
+
+    # Enriched flat rows include faction_coordination, trust deltas, liberal_accuser_accuracy_rate
+    rows = research.metrics_to_flat_rows(agg)
+    g2_row = rows[1]
+    assert g2_row["trust_pair_delta_count"] == 2
+    assert g2_row["trust_mean_delta"] == pytest.approx(0.0)
+    assert g2_row["trust_mean_abs_delta"] == pytest.approx(200.0)
+    assert g2_row["trust_min_delta"] == pytest.approx(-200.0)
+    assert g2_row["trust_max_delta"] == pytest.approx(200.0)
+    assert g2_row["accusations_liberal_accuser_accuracy_rate"] == pytest.approx(0.5)
+    assert g2_row["coord_liberal_mutual_positive_trust_rate"] == pytest.approx(2 / 3)
+    assert g2_row["coord_liberal_vote_agreement_rate"] == pytest.approx(1.0)
+    assert g2_row["coord_liberal_non_accusation_rate"] == pytest.approx(0.5)
+    assert g2_row["coord_fascist_mutual_positive_trust_rate"] == pytest.approx(0.0)
+    assert g2_row["coord_fascist_vote_agreement_rate"] == pytest.approx(1.0)
+    assert g2_row["coord_fascist_non_accusation_rate"] == pytest.approx(1.0)
+
+    # win_rate_aggregation reflects actual method(s) used
+    # Default rec1 judgments use {"overall": rate} -> preferred_key
+    r_pref = research.analyze_game(rec1, judgments=judg1)
+    assert r_pref.claims.win_rate_aggregation == "preferred_key"
+
+    # Without judgments -> not_applicable
+    r_none = research.analyze_game(rec1, judgments=[])
+    assert r_none.claims.win_rate_aggregation == "not_applicable"
+
+    def replace_wr(val_fn: Any) -> list[research.JudgmentRecord]:
+        updated: list[research.JudgmentRecord] = []
+        for idx, rec in enumerate(judg1):
+            d = rec.to_dict()
+            if not research.is_not_applicable(d["action_win_rates"]):
+                base_val = float(d["action_win_rates"]["overall"])
+                d["action_win_rates"] = val_fn(idx, rec.timing, base_val)
+            updated.append(research.JudgmentRecord.from_dict(d))
+        return updated
+
+    # Pure scalar
+    r_scalar = research.analyze_game(rec1, judgments=replace_wr(lambda _i, _t, v: v))
+    assert r_scalar.claims.win_rate_aggregation == "scalar"
+
+    # Pure max_action_win_rate
+    r_max = research.analyze_game(
+        rec1, judgments=replace_wr(lambda _i, _t, v: {"Nominate:1": v - 0.1, "Wait": v})
+    )
+    assert r_max.claims.win_rate_aggregation == "max_action_win_rate"
+
+    # Mixed (scalar before, preferred_key after)
+    r_mixed = research.analyze_game(
+        rec1,
+        judgments=replace_wr(
+            lambda _i, timing, v: v if timing == "before" else {"overall": v}
+        ),
+    )
+    assert r_mixed.claims.win_rate_aggregation == "mixed"

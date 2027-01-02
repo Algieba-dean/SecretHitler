@@ -794,8 +794,8 @@ impl Game {
                         chancellor,
                         ..
                     } => {
-                        president.0 < self.public.players
-                            && chancellor.0 < self.public.players
+                        self.is_living(president)
+                            && self.is_living(chancellor)
                             && president != chancellor
                     }
                     StanceBody::VoteIntent { .. } => matches!(self.public.phase, Phase::Voting(_)),
@@ -822,8 +822,8 @@ impl Game {
                         chancellor,
                         ..
                     } => {
-                        president.0 < self.public.players
-                            && chancellor.0 < self.public.players
+                        self.is_living(president)
+                            && self.is_living(chancellor)
                             && president != chancellor
                     }
                     ProposedAction::RequestVeto
@@ -1162,12 +1162,27 @@ impl Game {
         }
     }
 
-    pub(crate) fn enter_nomination_window(&mut self) {
+    fn reset_turn_buffers(comm: &mut CommunicationState, d: &mut DiscussionState) {
+        comm.queue.clear();
+        comm.round_vote_decisions.fill(None);
+        comm.pending_power = None;
+        comm.speak_context = SpeakContext::Round;
+        d.speaker = None;
+        d.claim_role = None;
+    }
+
+    fn enter_direction_window(&mut self, advance_election: bool, nomination: bool) {
         if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
-            d.election += 1;
+            if advance_election {
+                d.election += 1;
+            }
             d.subphase = DiscussionSubphase::ChooseDirection;
             d.round = 1;
-            d.max_rounds = comm.protocol.nomination_rounds;
+            d.max_rounds = if nomination {
+                comm.protocol.nomination_rounds
+            } else {
+                comm.protocol.voting_rounds
+            };
             d.direction = None;
             d.speaker = None;
             d.claim_role = None;
@@ -1178,43 +1193,26 @@ impl Game {
         }
     }
 
+    pub(crate) fn enter_nomination_window(&mut self) {
+        self.enter_direction_window(true, true);
+    }
+
     pub(crate) fn enter_voting_window(&mut self) {
-        if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
-            d.subphase = DiscussionSubphase::ChooseDirection;
-            d.round = 1;
-            d.max_rounds = comm.protocol.voting_rounds;
-            d.direction = None;
-            d.speaker = None;
-            d.claim_role = None;
-            comm.queue.clear();
-            comm.round_vote_decisions.fill(None);
-            comm.speak_context = SpeakContext::Round;
-            comm.phase_message_count = 0;
-        }
+        self.enter_direction_window(false, false);
     }
 
     pub(crate) fn clear_voting_turn(&mut self) {
         if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
-            comm.queue.clear();
-            comm.round_vote_decisions.fill(None);
-            comm.pending_power = None;
-            comm.speak_context = SpeakContext::Round;
-            d.speaker = None;
-            d.claim_role = None;
+            Self::reset_turn_buffers(comm, d);
         }
     }
 
     pub(crate) fn clear_discussion_turn(&mut self) {
         if let (Some(comm), Some(d)) = (&mut self.comm, &mut self.public.discussion) {
-            comm.queue.clear();
-            comm.round_vote_decisions.fill(None);
-            comm.pending_power = None;
-            comm.speak_context = SpeakContext::Round;
+            Self::reset_turn_buffers(comm, d);
             comm.phase_message_count = 0;
             d.subphase = DiscussionSubphase::ActOrWait;
             d.direction = None;
-            d.speaker = None;
-            d.claim_role = None;
         }
     }
 }

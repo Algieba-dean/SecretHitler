@@ -256,6 +256,28 @@ fn trust_and_stance_validation_and_vote_intent_only_in_voting() {
         ),
         Err(Error::IllegalAction)
     );
+    assert_eq!(
+        ge.step(
+            Seat(1),
+            say(SpeechBody::Stance(StanceBody::Government {
+                president: Seat(4),
+                chancellor: Seat(0),
+                support: true,
+            }))
+        ),
+        Err(Error::IllegalAction)
+    );
+    assert_eq!(
+        ge.step(
+            Seat(1),
+            say(SpeechBody::Stance(StanceBody::Government {
+                president: Seat(0),
+                chancellor: Seat(4),
+                support: false,
+            }))
+        ),
+        Err(Error::IllegalAction)
+    );
     assert_eq!(ge, before_exec);
     ge.step(
         Seat(1),
@@ -435,6 +457,22 @@ fn proposal_and_inquiry_validation_and_non_binding_promises() {
         say(SpeechBody::Proposal {
             kind: ProposalKind::Commit,
             target_action: ProposedAction::Nominate(Seat(4)),
+        }),
+        say(SpeechBody::Proposal {
+            kind: ProposalKind::Commit,
+            target_action: ProposedAction::Vote {
+                president: Seat(4),
+                chancellor: Seat(0),
+                ballot: Ballot::Yes,
+            },
+        }),
+        say(SpeechBody::Proposal {
+            kind: ProposalKind::Commit,
+            target_action: ProposedAction::Vote {
+                president: Seat(0),
+                chancellor: Seat(4),
+                ballot: Ballot::No,
+            },
         }),
     ] {
         assert_eq!(ge.step(Seat(1), bad), Err(Error::IllegalAction));

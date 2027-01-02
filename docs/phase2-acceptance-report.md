@@ -8,7 +8,7 @@
 - **实验组**：`group = "A"`（无交流组，`version: 1` 记录与快照）与 `group = "B"`（结构化交流组，`version: 2` 记录与快照，默认协议 `2:4:4:1`，支持 `compact` `1:2:2:1` / `standard` `2:4:4:1` / `relaxed` `3:6:6:1` 与自定义协议）
 - **支持人数**：5、6、7、8、9、10 人
 - **平台**：Microsoft Windows 11 专业版 (`10.0.22631`)，x64 CPython 3.12.8，`rustc 1.100.1 (20ddd0171 2026-11-25)`，`cargo 1.100.1 (3acc79c0c 2026-11-05)`，`uv 0.6.10 (f2a2d982b 2025-03-25)`
-- **基线提交**：`spec44/integration`（`8232aa4`，含 #45–#53）+ #54 基准扩展、端到端演示与 `isolation.py` 周期性快照路径修复
+- **基线提交**：`spec44/integration`（`3504fc6`，含 #45–#54）及本分支双轴代码审查修复（`game-core` / `game-sim`、`tests/python`、`packages/research`）
 - **留待后续**：强化学习训练、神经网络、SQLite/Parquet/DuckDB 实验存储、FastAPI 服务与前端界面将在后续阶段实施。
 
 ## 自动化验证结果
@@ -20,9 +20,9 @@
 | Rust 单元、集成与属性测试 | `cargo test --workspace --locked` | **89 通过，0 失败**（`game-core` 75，`game-sim` 14，含 A/B 跨组与 `proptest` 随机对局审计） |
 | Python 扩展构建 | `uv sync --locked --reinstall-package game-python` | 通过（PyO3 + maturin 1.9.6 锁定构建） |
 | Python 静态检查 | `uv run --locked ruff check tests/python game_python.pyi examples packages/research` | 通过（All checks passed!） |
-| Python 格式检查 | `uv run --locked ruff format --check tests/python game_python.pyi examples packages/research` | 通过（25 files already formatted） |
+| Python 格式检查 | `uv run --locked ruff format --check tests/python game_python.pyi examples packages/research` | 通过（26 files already formatted） |
 | Python 类型检查 | `uv run --locked pyright` | 通过（0 errors, 0 warnings, 0 informations） |
-| Python 黑盒验收、研究包与属性测试 | `uv run --locked pytest` | **133 通过，0 失败**（`tests/python` 121，`packages/research/tests` 12） |
+| Python 黑盒验收、研究包与属性测试 | `uv run --locked pytest` | **135 通过，0 失败**（`tests/python` 121，`packages/research/tests` 14） |
 | 阶段二端到端演示（确定性双跑） | `uv run --locked python examples/group_b_demo.py` | 通过（退出码 0，双跑输出逐字节一致） |
 
 ## 5–10 人 A/B 跨组规则验收矩阵（对照 #1、#17、#44）

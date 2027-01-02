@@ -117,6 +117,7 @@ def fifth_hand(win: bool) -> Game:
 
 def make_protocol(
     *,
+    version: int = 1,
     nomination_rounds: int = 2,
     voting_rounds: int = 4,
     executive_rounds: int = 4,
@@ -138,7 +139,7 @@ def make_protocol(
     }
     categories.update(category_overrides)
     return {
-        "version": 1,
+        "version": version,
         "nomination_rounds": nomination_rounds,
         "voting_rounds": voting_rounds,
         "executive_rounds": executive_rounds,

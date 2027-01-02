@@ -476,7 +476,12 @@ impl Game {
                 Phase::Voting(_) => {
                     self.submit_voting_decision(seat, RoundVoteDecision::Wait, shuffles)?
                 }
-                _ => self.wait_round(),
+                Phase::Nomination | Phase::Executive(_) => self.wait_round(),
+                Phase::PresidentDiscard
+                | Phase::ChancellorDiscard
+                | Phase::VetoResponse
+                | Phase::ForcedDiscard
+                | Phase::Terminal => return Err(Error::IllegalAction),
             },
             Action::Speak(speech) => self.speak(seat, speech),
             Action::Nominate(chancellor) => {

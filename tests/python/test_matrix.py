@@ -12,6 +12,7 @@ from helpers import (
     QUOTAS,
     Action,
     advance,
+    make_protocol,
     make_roles,
     reject,
 )
@@ -61,30 +62,7 @@ def test_rejects_unsupported_configurations() -> None:
     with pytest.raises(ValueError, match="^Rules$"):
         new_game(5, rules=2)
     with pytest.raises(ValueError, match="^Protocol$"):
-        new_game(
-            5,
-            group="A",
-            protocol={
-                "version": 1,
-                "nomination_rounds": 2,
-                "voting_rounds": 4,
-                "executive_rounds": 4,
-                "legislation_spectator_rounds": 1,
-                "enabled_categories": {
-                    "policy_claim": True,
-                    "power_claim": True,
-                    "identity_claim": True,
-                    "trust": True,
-                    "challenge": True,
-                    "deck_estimate": True,
-                    "stance": True,
-                    "proposal": True,
-                    "inquiry": True,
-                    "retract": True,
-                },
-                "max_messages_per_phase": None,
-            },
-        )
+        new_game(5, group="A", protocol=make_protocol())
 
 
 def setup_and_terms(n: int) -> None:

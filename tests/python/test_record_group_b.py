@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from helpers import make_protocol
 
 import game_python
 
@@ -49,26 +50,12 @@ GOLDEN_GROUP_A_RECORD = (
     '"crc32":371015695}\n'
 )
 
-COMPACT_PROTOCOL: dict[str, Any] = {
-    "version": 1,
-    "nomination_rounds": 1,
-    "voting_rounds": 2,
-    "executive_rounds": 2,
-    "legislation_spectator_rounds": 1,
-    "enabled_categories": {
-        "policy_claim": True,
-        "power_claim": True,
-        "identity_claim": True,
-        "trust": True,
-        "challenge": True,
-        "deck_estimate": True,
-        "stance": True,
-        "proposal": True,
-        "inquiry": True,
-        "retract": True,
-    },
-    "max_messages_per_phase": None,
-}
+COMPACT_PROTOCOL: dict[str, Any] = make_protocol(
+    nomination_rounds=1,
+    voting_rounds=2,
+    executive_rounds=2,
+    legislation_spectator_rounds=1,
+)
 
 
 def _silence() -> dict[str, Any]:
