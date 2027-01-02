@@ -58,12 +58,13 @@ def _speak_round(
             obs = game.observe(other)
             assert obs["legal_actions"] == []
             if other == seat:
-                assert obs["speech_options"] == {
-                    "silence": True,
-                    "refuse": True,
-                    "reply_to_ids": [],
-                    "supersedes_ids": [],
-                }
+                opts = obs["speech_options"]
+                assert opts["silence"] is True
+                assert opts["refuse"] is True
+                assert opts["in_claim_window"] is False
+                assert opts["deck_estimate_range"] == [0, 6]
+                assert opts["reply_to_ids"] == []
+                assert opts["supersedes_ids"] == []
             else:
                 assert obs.get("speech_options") is None
                 with pytest.raises(ValueError, match="^IllegalAction$"):
@@ -579,3 +580,446 @@ def test_group_b_end_to_end_all_table_sizes(players: int) -> None:
         assert g.observe(seat).get("speech_options") is None
         with pytest.raises(ValueError, match="^IllegalAction$"):
             g.step(seat, {"Speak": speech})
+
+
+def _speech(body: Any) -> dict[str, Any]:
+    return {"Speak": {"body": body, "reply_to": None, "supersedes": None}}
+
+
+def _public_event_id(game: Any, predicate: Any) -> int:
+    private_keys = {"Voted", "Hand", "Discarded", "PartyRevealed", "Peeked"}
+    public_events = [
+        ev
+        for ev in game.observe(0)["history"]
+        if not (isinstance(ev, dict) and next(iter(ev)) in private_keys)
+    ]
+    for idx, ev in enumerate(public_events):
+        if predicate(ev):
+            return idx + 1
+    raise AssertionError("matching public event not found")
+
+
+def _enact_with_discards(
+    game: Any, president: int, chancellor: int, p_discard: str, c_discard: str
+) -> None:
+    _elect_yes(game, president, chancellor, "Clockwise")
+    n = game.observe(0)["public"]["players"]
+    executed = set(game.observe(0)["public"].get("executed", []))
+    specs = [
+        (president + off) % n
+        for off in range(1, n + 1)
+        if (president + off) % n not in executed
+        and (president + off) % n not in (president, chancellor)
+    ]
+    _speak_round(game, specs, "Silence")
+    game.step(president, {"Discard": p_discard})
+    game.step(chancellor, {"Discard": c_discard})
+
+
+def test_group_b_factual_claims_validation_and_lies() -> None:
+    fas_deck = ["Fascist", "Fascist", "Liberal"] * 5 + ["Fascist", "Liberal"]
+    roles7 = [
+        "Hitler",
+        "Fascist",
+        "Fascist",
+        "Liberal",
+        "Liberal",
+        "Liberal",
+        "Liberal",
+    ]
+    g = new_game(
+        7,
+        group="B",
+        rules=1,
+        seed=7,
+        opening={"roles": roles7, "deck": fas_deck, "president": 0},
+        protocol=_protocol(nomination_rounds=1, voting_rounds=1, executive_rounds=1),
+    )
+
+    # Enact leg 1: (0, 1) discards L, F -> F
+    _enact_with_discards(g, 0, 1, "Liberal", "Fascist")
+    c_opts = g.observe(1)["speech_options"]
+    assert c_opts["in_claim_window"] is True
+    assert c_opts["enabled_categories"] == ["PolicyClaim"]
+    assert c_opts["claimable_legislations"] == [
+        {"legislation_id": 1, "election": 1, "role": "Chancellor", "max_liberals": 2}
+    ]
+    assert c_opts["claimable_powers"] == []
+    assert c_opts["deck_estimate_range"] == [0, 6]
+
+    snap_before = g.observe(1)
+    # Unauthorized role, wrong leg id, out-of-range liberals, non-policy bodies
+    for bad_body in (
+        {"PolicyClaim": {"legislation_id": 1, "role": "President", "liberals": 1}},
+        {"PolicyClaim": {"legislation_id": 0, "role": "Chancellor", "liberals": 1}},
+        {"PolicyClaim": {"legislation_id": 1, "role": "Chancellor", "liberals": 3}},
+        {"IdentityClaim": {"target": 0, "claim": "Liberal"}},
+        {"DeckEstimate": {"liberal_remaining": 3}},
+    ):
+        with pytest.raises(ValueError, match="^IllegalAction$"):
+            g.step(1, _speech(bad_body))
+        assert g.observe(1) == snap_before
+
+    with pytest.raises(ValueError, match="^InvalidInput$"):
+        g.step(
+            1,
+            _speech(
+                {
+                    "PolicyClaim": {
+                        "legislation_id": 1,
+                        "role": "Chancellor",
+                        "liberals": -1,
+                    }
+                }
+            ),
+        )
+    assert g.observe(1) == snap_before
+
+    # Chancellor can lie (claims 2L)
+    g.step(
+        1,
+        _speech(
+            {"PolicyClaim": {"legislation_id": 1, "role": "Chancellor", "liberals": 2}}
+        ),
+    )
+    # President out-of-range 4 rejected, 3 allowed
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(
+            0,
+            _speech(
+                {
+                    "PolicyClaim": {
+                        "legislation_id": 1,
+                        "role": "President",
+                        "liberals": 4,
+                    }
+                }
+            ),
+        )
+    g.step(
+        0,
+        _speech(
+            {"PolicyClaim": {"legislation_id": 1, "role": "President", "liberals": 3}}
+        ),
+    )
+
+    # Enact leg 2 (1, 2) -> Investigate power
+    _enact_with_discards(g, 1, 2, "Liberal", "Fascist")
+    g.step(2, _speech("Silence"))
+    g.step(1, _speech("Silence"))
+    g.step(1, {"ChooseDirection": "Clockwise"})
+    _speak_round(g, [2, 3, 4, 5, 6, 0, 1], "Silence")
+    g.step(1, {"Investigate": 3})
+    inv_pub_id = _public_event_id(g, lambda e: e == {"Investigated": 3})
+
+    # Next nomination window: validate DeckEstimate, IdentityClaim, PowerClaim
+    g.step(2, {"ChooseDirection": "Clockwise"})
+    # Seat 3 has no office/power records
+    s3_opts = g.observe(3)["speech_options"]
+    assert s3_opts["in_claim_window"] is False
+    assert s3_opts["claimable_legislations"] == []
+    assert s3_opts["claimable_powers"] == []
+    assert s3_opts["enabled_categories"] == ["IdentityClaim", "DeckEstimate"]
+    assert s3_opts["all_targets"] == list(range(7))
+    assert s3_opts["living_targets"] == list(range(7))
+
+    s3_before = g.observe(3)
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(3, _speech({"DeckEstimate": {"liberal_remaining": 7}}))
+    with pytest.raises(ValueError, match="^InvalidInput$"):
+        g.step(3, _speech({"DeckEstimate": {"liberal_remaining": -1}}))
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(3, _speech({"IdentityClaim": {"target": 7, "claim": "Liberal"}}))
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(
+            3,
+            _speech(
+                {
+                    "PowerClaim": {
+                        "Investigate": {
+                            "public_id": inv_pub_id,
+                            "target": 3,
+                            "party": "Liberal",
+                        }
+                    }
+                }
+            ),
+        )
+    assert g.observe(3) == s3_before
+
+    g.step(3, _speech({"DeckEstimate": {"liberal_remaining": 0}}))
+    g.step(4, _speech({"DeckEstimate": {"liberal_remaining": 6}}))
+    g.step(5, _speech({"IdentityClaim": {"target": 5, "claim": "NotHitler"}}))
+    g.step(6, _speech({"IdentityClaim": {"target": 0, "claim": "Hitler"}}))
+    g.step(0, _speech({"IdentityClaim": {"target": 1, "claim": "Fascist"}}))
+
+    # Seat 1 can lie about Investigate (Seat 3 is Liberal, claims Fascist)
+    s1_opts = g.observe(1)["speech_options"]
+    assert s1_opts["enabled_categories"] == [
+        "PolicyClaim",
+        "PowerClaim",
+        "IdentityClaim",
+        "DeckEstimate",
+    ]
+    assert s1_opts["claimable_powers"] == [
+        {"Investigate": {"public_id": inv_pub_id, "election": 2, "target": 3}}
+    ]
+    with pytest.raises(ValueError, match="^IllegalAction$"):
+        g.step(
+            1,
+            _speech(
+                {
+                    "PowerClaim": {
+                        "Investigate": {
+                            "public_id": inv_pub_id,
+                            "target": 4,
+                            "party": "Liberal",
+                        }
+                    }
+                }
+            ),
+        )
+    g.step(
+        1,
+        _speech(
+            {
+                "PowerClaim": {
+                    "Investigate": {
+                        "public_id": inv_pub_id,
+                        "target": 3,
+                        "party": "Fascist",
+                    }
+                }
+            }
+        ),
+    )
+
+    # 5p Peek power claim with ordered cards
+    roles5 = ["Hitler", "Fascist", "Liberal", "Liberal", "Liberal"]
+    g5 = new_game(
+        5,
+        group="B",
+        rules=1,
+        seed=7,
+        opening={"roles": roles5, "deck": fas_deck, "president": 0},
+        protocol=_protocol(nomination_rounds=1, voting_rounds=1, executive_rounds=1),
+    )
+    for r in range(3):
+        p = r
+        c = (r + 1) % 5
+        _enact_with_discards(g5, p, c, "Liberal", "Fascist")
+        g5.step(c, _speech("Silence"))
+        g5.step(p, _speech("Silence"))
+    peek_pub_id = g5.observe(2)["public"]["discussion"]["public_id"]
+    g5.step(2, "Peek")
+    g5.step(3, {"ChooseDirection": "Clockwise"})
+    for s in (4, 0, 1):
+        with pytest.raises(ValueError, match="^IllegalAction$"):
+            g5.step(
+                s,
+                _speech(
+                    {
+                        "PowerClaim": {
+                            "Peek": {
+                                "public_id": peek_pub_id,
+                                "cards": ["Liberal", "Liberal", "Liberal"],
+                            }
+                        }
+                    }
+                ),
+            )
+        g5.step(s, _speech("Silence"))
+    assert g5.observe(2)["speech_options"]["claimable_powers"] == [
+        {"Peek": {"public_id": peek_pub_id, "election": 3}}
+    ]
+    g5.step(
+        2,
+        _speech(
+            {
+                "PowerClaim": {
+                    "Peek": {
+                        "public_id": peek_pub_id,
+                        "cards": ["Liberal", "Fascist", "Liberal"],
+                    }
+                }
+            }
+        ),
+    )
+
+
+def test_group_b_factual_claims_zero_leakage_and_ablations() -> None:
+    proto = _protocol(nomination_rounds=1, voting_rounds=1, executive_rounds=1)
+    roles5 = ["Hitler", "Fascist", "Liberal", "Liberal", "Liberal"]
+
+    # 1. Paired policy hands ([L, L, F] vs [L, F, F], both enact L)
+    deck_a = ["Liberal", "Liberal", "Fascist"] + ["Liberal"] * 4 + ["Fascist"] * 10
+    deck_b = ["Liberal", "Fascist", "Fascist"] + ["Liberal"] * 5 + ["Fascist"] * 9
+    ga = new_game(
+        5,
+        group="B",
+        seed=7,
+        opening={"roles": roles5, "deck": deck_a, "president": 0},
+        protocol=proto,
+    )
+    gb = new_game(
+        5,
+        group="B",
+        seed=7,
+        opening={"roles": roles5, "deck": deck_b, "president": 0},
+        protocol=proto,
+    )
+    _enact_with_discards(ga, 0, 1, "Fascist", "Liberal")
+    _enact_with_discards(gb, 0, 1, "Fascist", "Fascist")
+    for s in range(5):
+        assert ga.observe(s)["public"] == gb.observe(s)["public"]
+        assert ga.observe(s).get("speech_options") == gb.observe(s).get(
+            "speech_options"
+        )
+        if s not in (0, 1):
+            assert ga.observe(s)["history"] == gb.observe(s)["history"]
+    for libs in (0, 1, 2):
+        msg = _speech(
+            {
+                "PolicyClaim": {
+                    "legislation_id": 1,
+                    "role": "Chancellor",
+                    "liberals": libs,
+                }
+            }
+        )
+        ga.fork().step(1, msg)
+        gb.fork().step(1, msg)
+
+    # 2. Paired investigated party (Seat 3 Liberal vs Fascist)
+    fas_deck = ["Fascist", "Fascist", "Liberal"] * 5 + ["Fascist", "Liberal"]
+    roles_l = [
+        "Hitler",
+        "Fascist",
+        "Fascist",
+        "Liberal",
+        "Liberal",
+        "Liberal",
+        "Liberal",
+    ]
+    roles_f = [
+        "Hitler",
+        "Fascist",
+        "Liberal",
+        "Fascist",
+        "Liberal",
+        "Liberal",
+        "Liberal",
+    ]
+    gi_l = new_game(
+        7,
+        group="B",
+        seed=7,
+        opening={"roles": roles_l, "deck": fas_deck, "president": 0},
+        protocol=proto,
+    )
+    gi_f = new_game(
+        7,
+        group="B",
+        seed=7,
+        opening={"roles": roles_f, "deck": fas_deck, "president": 0},
+        protocol=proto,
+    )
+    for g in (gi_l, gi_f):
+        _enact_with_discards(g, 0, 1, "Liberal", "Fascist")
+        g.step(1, _speech("Silence"))
+        g.step(0, _speech("Silence"))
+        _enact_with_discards(g, 1, 2, "Liberal", "Fascist")
+        g.step(2, _speech("Silence"))
+        g.step(1, _speech("Silence"))
+        g.step(1, {"ChooseDirection": "Clockwise"})
+        _speak_round(g, [2, 3, 4, 5, 6, 0, 1], "Silence")
+        g.step(1, {"Investigate": 3})
+        g.step(2, {"ChooseDirection": "Clockwise"})
+        for s in (3, 4, 5, 6, 0):
+            g.step(s, _speech("Silence"))
+    for s in range(7):
+        assert gi_l.observe(s)["public"] == gi_f.observe(s)["public"]
+        assert gi_l.observe(s).get("speech_options") == gi_f.observe(s).get(
+            "speech_options"
+        )
+        if s != 1:
+            assert gi_l.observe(s)["history"] == gi_f.observe(s)["history"]
+
+    # 3. Ablation toggles for each of the 4 factual categories
+    for key in ("policy_claim", "power_claim", "identity_claim", "deck_estimate"):
+        ablated = _protocol(
+            nomination_rounds=1,
+            voting_rounds=1,
+            executive_rounds=1,
+            **{key: False},
+        )
+        g = new_game(
+            7,
+            group="B",
+            seed=7,
+            opening={"roles": roles_l, "deck": fas_deck, "president": 0},
+            protocol=ablated,
+        )
+        _enact_with_discards(g, 0, 1, "Liberal", "Fascist")
+        if key == "policy_claim":
+            assert g.observe(1)["speech_options"]["enabled_categories"] == []
+            assert g.observe(1)["speech_options"]["claimable_legislations"] == []
+            with pytest.raises(ValueError, match="^IllegalAction$"):
+                g.step(
+                    1,
+                    _speech(
+                        {
+                            "PolicyClaim": {
+                                "legislation_id": 1,
+                                "role": "Chancellor",
+                                "liberals": 1,
+                            }
+                        }
+                    ),
+                )
+        g.step(1, _speech("Refuse"))
+        g.step(0, _speech("Silence"))
+        _enact_with_discards(g, 1, 2, "Liberal", "Fascist")
+        g.step(2, _speech("Silence"))
+        g.step(1, _speech("Silence"))
+        g.step(1, {"ChooseDirection": "Clockwise"})
+        _speak_round(g, [2, 3, 4, 5, 6, 0, 1], "Silence")
+        g.step(1, {"Investigate": 3})
+        inv_id = _public_event_id(g, lambda e: e == {"Investigated": 3})
+        g.step(2, {"ChooseDirection": "Clockwise"})
+        for s in (3, 4, 5, 6, 0):
+            opts = g.observe(s)["speech_options"]
+            if key == "identity_claim":
+                assert "IdentityClaim" not in opts["enabled_categories"]
+                with pytest.raises(ValueError, match="^IllegalAction$"):
+                    g.step(
+                        s, _speech({"IdentityClaim": {"target": 0, "claim": "Liberal"}})
+                    )
+            if key == "deck_estimate":
+                assert "DeckEstimate" not in opts["enabled_categories"]
+                with pytest.raises(ValueError, match="^IllegalAction$"):
+                    g.step(s, _speech({"DeckEstimate": {"liberal_remaining": 3}}))
+            g.step(s, _speech("Silence"))
+        s1_opts = g.observe(1)["speech_options"]
+        if key == "power_claim":
+            assert "PowerClaim" not in s1_opts["enabled_categories"]
+            assert s1_opts["claimable_powers"] == []
+            with pytest.raises(ValueError, match="^IllegalAction$"):
+                g.step(
+                    1,
+                    _speech(
+                        {
+                            "PowerClaim": {
+                                "Investigate": {
+                                    "public_id": inv_id,
+                                    "target": 3,
+                                    "party": "Liberal",
+                                }
+                            }
+                        }
+                    ),
+                )
+        assert s1_opts["silence"] is True
+        assert s1_opts["refuse"] is True
+        g.step(1, _speech("Refuse"))
+        g.step(2, _speech("Silence"))

@@ -1,4 +1,7 @@
-use crate::{Action, Ballot, Error, Event, Game, Phase, Power, Seat, legislation::ShuffleSource};
+use crate::{
+    Action, Ballot, Error, Event, Game, Party, Phase, Policy, Power, Seat,
+    legislation::ShuffleSource,
+};
 use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -145,9 +148,57 @@ impl DiscussionState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoleClaim {
+    Liberal,
+    Fascist,
+    Hitler,
+    NotHitler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerClaimBody {
+    Investigate {
+        public_id: u64,
+        target: Seat,
+        party: Party,
+    },
+    Peek {
+        public_id: u64,
+        cards: [Policy; 3],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeechCategory {
+    PolicyClaim,
+    PowerClaim,
+    IdentityClaim,
+    Trust,
+    Challenge,
+    DeckEstimate,
+    Stance,
+    Proposal,
+    Inquiry,
+    Retract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeechBody {
     Silence,
     Refuse,
+    PolicyClaim {
+        legislation_id: u32,
+        role: ClaimRole,
+        liberals: u8,
+    },
+    PowerClaim(PowerClaimBody),
+    IdentityClaim {
+        target: Seat,
+        claim: RoleClaim,
+    },
+    DeckEstimate {
+        liberal_remaining: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,12 +208,63 @@ pub struct Speech {
     pub supersedes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimableLegislation {
+    pub legislation_id: u32,
+    pub election: u32,
+    pub role: ClaimRole,
+    pub max_liberals: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClaimablePower {
+    Investigate {
+        public_id: u64,
+        election: u32,
+        target: Seat,
+    },
+    Peek {
+        public_id: u64,
+        election: u32,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechOptions {
     pub silence: bool,
     pub refuse: bool,
+    pub in_claim_window: bool,
+    pub enabled_categories: Vec<SpeechCategory>,
+    pub claimable_legislations: Vec<ClaimableLegislation>,
+    pub claimable_powers: Vec<ClaimablePower>,
+    pub deck_estimate_range: (u8, u8),
+    pub living_targets: Vec<Seat>,
+    pub all_targets: Vec<Seat>,
     pub reply_to_ids: Vec<u64>,
     pub supersedes_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PublicLegislationRecord {
+    pub(crate) legislation_id: u32,
+    pub(crate) election: u32,
+    pub(crate) president: Seat,
+    pub(crate) chancellor: Seat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PublicPowerRecord {
+    Investigate {
+        public_id: u64,
+        election: u32,
+        president: Seat,
+        target: Seat,
+    },
+    Peek {
+        public_id: u64,
+        election: u32,
+        president: Seat,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +286,8 @@ pub(crate) struct CommunicationState {
     pub(crate) round_vote_decisions: Vec<Option<RoundVoteDecision>>,
     pub(crate) speak_context: SpeakContext,
     pub(crate) pending_power: Option<Power>,
+    pub(crate) legislation_records: Vec<PublicLegislationRecord>,
+    pub(crate) power_records: Vec<PublicPowerRecord>,
 }
 
 impl CommunicationState {
@@ -194,9 +298,20 @@ impl CommunicationState {
             round_vote_decisions: vec![None; players as usize],
             speak_context: SpeakContext::Round,
             pending_power: None,
+            legislation_records: Vec::new(),
+            power_records: Vec::new(),
         }
     }
 }
+
+fn max_liberals(role: ClaimRole) -> u8 {
+    match role {
+        ClaimRole::Chancellor => 2,
+        ClaimRole::President => 3,
+    }
+}
+
+const DECK_ESTIMATE_MAX: u8 = 6;
 
 fn build_speaker_queue(
     players: u8,
@@ -330,6 +445,7 @@ impl Game {
     }
 
     pub(crate) fn speech_options(&self, seat: Seat) -> Option<SpeechOptions> {
+        let comm = self.comm.as_ref()?;
         let d = self.public.discussion.as_ref()?;
         if self.public.phase == Phase::Terminal
             || self.public.executed.contains(&seat)
@@ -341,19 +457,179 @@ impl Game {
         {
             return None;
         }
+        let in_claim_window = d.subphase == DiscussionSubphase::Claim;
+        let cats = comm.protocol.enabled_categories;
+
+        let claimable_legislations = if cats.policy_claim {
+            comm.legislation_records
+                .iter()
+                .filter_map(|rec| {
+                    let role = if rec.chancellor == seat {
+                        ClaimRole::Chancellor
+                    } else if rec.president == seat {
+                        ClaimRole::President
+                    } else {
+                        return None;
+                    };
+                    if in_claim_window
+                        && (rec.legislation_id != d.legislation_id || d.claim_role != Some(role))
+                    {
+                        return None;
+                    }
+                    Some(ClaimableLegislation {
+                        legislation_id: rec.legislation_id,
+                        election: rec.election,
+                        role,
+                        max_liberals: max_liberals(role),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let claimable_powers = if !in_claim_window && cats.power_claim {
+            comm.power_records
+                .iter()
+                .filter_map(|rec| match *rec {
+                    PublicPowerRecord::Investigate {
+                        public_id,
+                        election,
+                        president,
+                        target,
+                    } if president == seat => Some(ClaimablePower::Investigate {
+                        public_id,
+                        election,
+                        target,
+                    }),
+                    PublicPowerRecord::Peek {
+                        public_id,
+                        election,
+                        president,
+                    } if president == seat => Some(ClaimablePower::Peek {
+                        public_id,
+                        election,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut enabled_categories = Vec::new();
+        if cats.policy_claim && !claimable_legislations.is_empty() {
+            enabled_categories.push(SpeechCategory::PolicyClaim);
+        }
+        if !in_claim_window {
+            if cats.power_claim && !claimable_powers.is_empty() {
+                enabled_categories.push(SpeechCategory::PowerClaim);
+            }
+            if cats.identity_claim {
+                enabled_categories.push(SpeechCategory::IdentityClaim);
+            }
+            if cats.deck_estimate {
+                enabled_categories.push(SpeechCategory::DeckEstimate);
+            }
+        }
+
+        let (living_targets, all_targets) = if in_claim_window {
+            (Vec::new(), Vec::new())
+        } else {
+            let all: Vec<Seat> = (0..self.public.players).map(Seat).collect();
+            let living: Vec<Seat> = all
+                .iter()
+                .copied()
+                .filter(|s| !self.public.executed.contains(s))
+                .collect();
+            (living, all)
+        };
+
         Some(SpeechOptions {
             silence: true,
             refuse: true,
+            in_claim_window,
+            enabled_categories,
+            claimable_legislations,
+            claimable_powers,
+            deck_estimate_range: (0, DECK_ESTIMATE_MAX),
+            living_targets,
+            all_targets,
             reply_to_ids: Vec::new(),
             supersedes_ids: Vec::new(),
         })
     }
 
     pub(crate) fn is_legal_speech(&self, seat: Seat, speech: Speech) -> bool {
-        if self.speech_options(seat).is_none() {
+        if speech.reply_to.is_some() || speech.supersedes.is_some() {
             return false;
         }
-        speech.reply_to.is_none() && speech.supersedes.is_none()
+        let Some(opts) = self.speech_options(seat) else {
+            return false;
+        };
+        let (Some(comm), Some(d)) = (&self.comm, &self.public.discussion) else {
+            return false;
+        };
+        let cats = comm.protocol.enabled_categories;
+        match speech.body {
+            SpeechBody::Silence | SpeechBody::Refuse => true,
+            SpeechBody::PolicyClaim {
+                legislation_id,
+                role,
+                liberals,
+            } => {
+                if !cats.policy_claim || liberals > max_liberals(role) {
+                    return false;
+                }
+                if d.subphase == DiscussionSubphase::Claim
+                    && (legislation_id != d.legislation_id || d.claim_role != Some(role))
+                {
+                    return false;
+                }
+                comm.legislation_records.iter().any(|rec| {
+                    rec.legislation_id == legislation_id
+                        && match role {
+                            ClaimRole::Chancellor => rec.chancellor == seat,
+                            ClaimRole::President => rec.president == seat,
+                        }
+                })
+            }
+            SpeechBody::PowerClaim(body) => {
+                if opts.in_claim_window || !cats.power_claim {
+                    return false;
+                }
+                comm.power_records.iter().any(|rec| match (*rec, body) {
+                    (
+                        PublicPowerRecord::Investigate {
+                            public_id: rec_id,
+                            president,
+                            target: rec_target,
+                            ..
+                        },
+                        PowerClaimBody::Investigate {
+                            public_id, target, ..
+                        },
+                    ) => president == seat && rec_id == public_id && rec_target == target,
+                    (
+                        PublicPowerRecord::Peek {
+                            public_id: rec_id,
+                            president,
+                            ..
+                        },
+                        PowerClaimBody::Peek { public_id, .. },
+                    ) => president == seat && rec_id == public_id,
+                    _ => false,
+                })
+            }
+            SpeechBody::IdentityClaim { target, .. } => {
+                !opts.in_claim_window && cats.identity_claim && target.0 < self.public.players
+            }
+            SpeechBody::DeckEstimate { liberal_remaining } => {
+                !opts.in_claim_window
+                    && cats.deck_estimate
+                    && liberal_remaining <= DECK_ESTIMATE_MAX
+            }
+        }
     }
 
     pub(crate) fn is_legal_action(&self, seat: Seat, action: Action) -> Result<bool, Error> {
@@ -536,10 +812,37 @@ impl Game {
         d.max_rounds = 1;
         d.speaker = Some(gov.chancellor);
         d.claim_role = Some(ClaimRole::Chancellor);
+        comm.legislation_records.push(PublicLegislationRecord {
+            legislation_id: d.legislation_id,
+            election: d.election,
+            president: gov.president,
+            chancellor: gov.chancellor,
+        });
         comm.queue = vec![gov.president];
         comm.round_vote_decisions.fill(None);
         comm.speak_context = SpeakContext::Round;
         comm.pending_power = pending_power;
+    }
+
+    pub(crate) fn record_investigate(&mut self, president: Seat, target: Seat) {
+        if let (Some(comm), Some(d)) = (&mut self.comm, &self.public.discussion) {
+            comm.power_records.push(PublicPowerRecord::Investigate {
+                public_id: d.public_id,
+                election: d.election,
+                president,
+                target,
+            });
+        }
+    }
+
+    pub(crate) fn record_peek(&mut self, president: Seat) {
+        if let (Some(comm), Some(d)) = (&mut self.comm, &self.public.discussion) {
+            comm.power_records.push(PublicPowerRecord::Peek {
+                public_id: d.public_id,
+                election: d.election,
+                president,
+            });
+        }
     }
 
     pub(crate) fn speak(&mut self, seat: Seat, speech: Speech) {

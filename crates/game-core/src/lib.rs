@@ -6,8 +6,9 @@ mod replay;
 mod snapshot;
 
 pub use communication::{
-    ClaimRole, Direction, DiscussionState, DiscussionSubphase, EnabledCategories, Protocol, Speech,
-    SpeechBody, SpeechOptions,
+    ClaimRole, ClaimableLegislation, ClaimablePower, Direction, DiscussionState,
+    DiscussionSubphase, EnabledCategories, PowerClaimBody, Protocol, RoleClaim, Speech, SpeechBody,
+    SpeechCategory, SpeechOptions,
 };
 use communication::{CommunicationState, RoundVoteDecision};
 use legislation::ShuffleSource;
