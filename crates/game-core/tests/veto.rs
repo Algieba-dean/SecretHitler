@@ -41,7 +41,11 @@ fn five_red(n: u8, tail: [Policy; 8]) -> Game {
     for _ in 0..2 {
         let gov = elect(&mut g, Yes);
         step(&mut g, gov.president, Discard(L));
-        step(&mut g, gov.chancellor, Discard(F));
+        let result = step(&mut g, gov.chancellor, Discard(F));
+        if result.public.phase == Phase::Executive(Power::Investigate) {
+            let target = g.legal_actions(gov.president).unwrap()[0];
+            step(&mut g, gov.president, target);
+        }
     }
     for _ in 0..9 {
         elect(&mut g, No);
@@ -51,7 +55,7 @@ fn five_red(n: u8, tail: [Policy; 8]) -> Game {
 
 #[test]
 fn chaos_unlocks_one_request_and_rejection_forces_enactment() {
-    for n in 5..=6 {
+    for n in 5..=10 {
         let mut g = five_red(n, [F, F, L, F, F, L, L, L]);
         let Government {
             president: p,
@@ -119,7 +123,7 @@ fn first_veto(n: u8, tail: [Policy; 8]) -> Game {
 
 #[test]
 fn agreement_preserves_terms_and_replenishes_short_deck_below_three_failures() {
-    for n in 5..=6 {
+    for n in 5..=10 {
         let mut g = first_veto(n, [F, F, L, L, F, F, L, L]);
         elect(&mut g, No);
         elect(&mut g, No);
@@ -143,7 +147,7 @@ fn agreement_preserves_terms_and_replenishes_short_deck_below_three_failures() {
 
 #[test]
 fn third_failure_flips_original_top_unless_draw_is_empty() {
-    for n in 5..=6 {
+    for n in 5..=10 {
         for (tail, failures, order, blue) in [
             (
                 [F, F, L, F, F, L, L, L],
@@ -199,7 +203,61 @@ fn third_failure_flips_original_top_unless_draw_is_empty() {
                 assert_eq!(g.policies().draw, order);
             }
             assert_eq!(g.shuffles(), [order]);
+            let snapshot = g.snapshot();
+            let wire = serde_json::to_vec(&snapshot).unwrap();
+            let restored: Snapshot = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(restored, snapshot);
             assert_conserved(&g);
         }
+    }
+}
+
+#[test]
+fn fourth_red_does_not_authorize_request_before_fifth_is_enacted() {
+    for n in 5..=10 {
+        let mut config = setup(n);
+        config.opening.as_mut().unwrap().deck.rotate_left(6);
+        let mut g = new_game(config).unwrap();
+        for _ in 0..12 {
+            elect(&mut g, No);
+        }
+        let gov = elect(&mut g, Yes);
+        step(&mut g, gov.president, Discard(F));
+        let before = g.snapshot();
+        assert_eq!(
+            g.step(gov.chancellor, RequestVeto),
+            Err(Error::IllegalAction)
+        );
+        assert_eq!(before, g.snapshot());
+        let next = step(&mut g, gov.chancellor, Discard(F));
+        assert_eq!(next.public.fascist, 5);
+        assert_eq!(next.public.phase, Phase::Executive(Power::Execute));
+    }
+}
+
+#[test]
+fn hidden_discards_are_indistinguishable_and_sixth_red_stops_before_shuffle() {
+    for n in 5..=10 {
+        let mut a = first_veto(n, [F, L, L, F, F, L, F, L]);
+        let mut b = first_veto(n, [F, L, L, F, L, L, F, F]);
+        elect(&mut a, No);
+        elect(&mut b, No);
+        let gov = request(&mut a);
+        assert_eq!(request(&mut b), gov);
+        let observer = (0..n)
+            .map(Seat)
+            .find(|&s| s != gov.president && s != gov.chancellor)
+            .unwrap();
+        assert_ne!(
+            a.observe(gov.chancellor).unwrap().hand,
+            b.observe(gov.chancellor).unwrap().hand
+        );
+        assert_eq!(a.observe(observer), b.observe(observer));
+        for g in [&mut a, &mut b] {
+            let next = step(g, gov.president, AcceptVeto);
+            assert_eq!(next.public.outcome.unwrap().reason, Reason::SixFascist);
+            assert!(g.shuffles().is_empty());
+        }
+        assert_eq!(a.observe(observer), b.observe(observer));
     }
 }
