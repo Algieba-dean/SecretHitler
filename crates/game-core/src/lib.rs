@@ -207,6 +207,8 @@ impl Game {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
+    Peek,
+    Investigate(Seat),
     Nominate(Seat),
     Vote(Ballot),
     Discard(Policy),
@@ -226,6 +228,16 @@ impl Game {
             } else {
                 vec![]
             });
+        }
+
+        if seat == self.public.president
+            && self.public.phase == Phase::Executive(Power::Investigate)
+        {
+            return Ok(self.investigation_targets());
+        }
+
+        if seat == self.public.president && self.public.phase == Phase::Executive(Power::Peek) {
+            return Ok(vec![Action::Peek]);
         }
         let hand = self.hand(seat);
         if !hand.is_empty() {
@@ -279,6 +291,9 @@ pub enum Phase {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
+    Peeked([Policy; 3]),
+    Investigated(Seat),
+    PartyRevealed(Party),
     Nominated(Government),
     Voted(Ballot),
     Hand(Vec<Policy>),
@@ -308,6 +323,8 @@ impl Game {
             return Err(Error::IllegalAction);
         }
         match action {
+            Action::Peek => self.peek(),
+            Action::Investigate(target) => self.investigate(target),
             Action::Nominate(chancellor) => {
                 self.public.phase = Phase::Voting(chancellor);
                 self.announce(Event::Nominated(Government {
@@ -566,6 +583,8 @@ impl PublicState {
         }
     }
 }
+
+mod intelligence;
 
 enum Enactment {
     Legislature,
