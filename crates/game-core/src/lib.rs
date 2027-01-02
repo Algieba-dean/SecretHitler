@@ -61,6 +61,7 @@ pub struct Game {
     history: Vec<Vec<Event>>,
     policies: Policies,
     ballots: Vec<Option<Ballot>>,
+    special_election_caller: Option<Seat>,
 }
 
 pub fn new_game(config: Config) -> Result<Game, Error> {
@@ -109,6 +110,7 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         },
         opening,
         public,
+        special_election_caller: None,
         ballots: vec![None; config.players as usize],
         history: vec![vec![]; config.players as usize],
     })
@@ -217,15 +219,26 @@ impl Game {
 pub enum Action {
     Peek,
     Investigate(Seat),
+    SpecialElection(Seat),
     Nominate(Seat),
     Vote(Ballot),
     Discard(Policy),
+    RequestVeto,
+    AcceptVeto,
+    RejectVeto,
 }
 
 impl Game {
     pub fn legal_actions(&self, seat: Seat) -> Result<Vec<Action>, Error> {
         if seat.0 >= self.public.players {
             return Err(Error::Seat);
+        }
+        if self.public.phase == Phase::VetoResponse {
+            return Ok(if seat == self.public.president {
+                vec![Action::AcceptVeto, Action::RejectVeto]
+            } else {
+                vec![]
+            });
         }
 
         if seat == self.public.president
@@ -237,13 +250,26 @@ impl Game {
         if seat == self.public.president && self.public.phase == Phase::Executive(Power::Peek) {
             return Ok(vec![Action::Peek]);
         }
+        if seat == self.public.president
+            && self.public.phase == Phase::Executive(Power::SpecialElection)
+        {
+            return Ok((0..self.public.players)
+                .map(Seat)
+                .filter(|&target| target != seat)
+                .map(Action::SpecialElection)
+                .collect());
+        }
         let hand = self.hand(seat);
         if !hand.is_empty() {
-            return Ok([Policy::Liberal, Policy::Fascist]
+            let mut actions: Vec<_> = [Policy::Liberal, Policy::Fascist]
                 .into_iter()
                 .filter(|p| hand.contains(p))
                 .map(Action::Discard)
-                .collect());
+                .collect();
+            if self.public.phase == Phase::ChancellorDiscard && self.public.fascist >= 5 {
+                actions.push(Action::RequestVeto);
+            }
+            return Ok(actions);
         }
         if matches!(self.public.phase, Phase::Voting(_)) {
             if self.ballots[seat.0 as usize].is_some() {
@@ -278,6 +304,8 @@ pub enum Phase {
     Voting(Seat),
     PresidentDiscard,
     ChancellorDiscard,
+    VetoResponse,
+    ForcedDiscard,
     Executive(Power),
     Terminal,
 }
@@ -285,11 +313,18 @@ pub enum Phase {
 pub enum Event {
     Peeked([Policy; 3]),
     Investigated(Seat),
+    SpecialElectionCalled {
+        president: Seat,
+        target: Seat,
+    },
     PartyRevealed(Party),
     Nominated(Government),
     Voted(Ballot),
     Hand(Vec<Policy>),
     Discarded(Policy),
+    VetoRequested,
+    VetoAccepted,
+    VetoRejected,
     Enacted(Policy),
     Ended(Outcome),
     Shuffled,
@@ -312,6 +347,15 @@ impl Game {
             return Err(Error::IllegalAction);
         }
         match action {
+            Action::SpecialElection(target) => {
+                self.announce(Event::SpecialElectionCalled {
+                    president: seat,
+                    target,
+                });
+                self.special_election_caller = Some(seat);
+                self.public.president = target;
+                self.public.phase = Phase::Nomination;
+            }
             Action::Peek => self.peek(),
             Action::Investigate(target) => self.investigate(target),
             Action::Nominate(chancellor) => {
@@ -320,6 +364,19 @@ impl Game {
                     president: seat,
                     chancellor,
                 }));
+            }
+            Action::RequestVeto => {
+                self.announce(Event::VetoRequested);
+                self.public.phase = Phase::VetoResponse;
+            }
+            Action::RejectVeto => {
+                self.announce(Event::VetoRejected);
+                self.public.phase = Phase::ForcedDiscard;
+            }
+            Action::AcceptVeto => {
+                self.announce(Event::VetoAccepted);
+                self.policies.discarded.append(&mut self.policies.hand);
+                self.advance_tracker();
             }
             Action::Discard(policy) => self.discard(seat, policy),
             Action::Vote(ballot) => {
@@ -377,15 +434,25 @@ impl Game {
         self.public.tracker += 1;
         if self.public.tracker == 3 {
             self.public.last_government = None;
+            // Chaos takes the original top card, even when only one or two remain.
+            if self.policies.draw.is_empty() {
+                self.replenish();
+            }
             let policy = self.policies.draw.remove(0);
             self.enact(policy, Enactment::Chaos);
         } else {
+            self.replenish();
             self.rotate();
         }
     }
 
     fn rotate(&mut self) {
-        self.public.president = Seat((self.public.president.0 + 1) % self.public.players);
+        // Resolve the successor only after any executive power has finished.
+        let previous = self
+            .special_election_caller
+            .take()
+            .unwrap_or(self.public.president);
+        self.public.president = Seat((previous.0 + 1) % self.public.players);
         self.public.phase = Phase::Nomination;
     }
 }
@@ -408,7 +475,9 @@ impl Game {
     fn hand(&self, seat: Seat) -> &[Policy] {
         match self.public.phase {
             Phase::PresidentDiscard if seat == self.public.president => &self.policies.hand,
-            Phase::ChancellorDiscard if seat == self.public.last_government.unwrap().chancellor => {
+            Phase::ChancellorDiscard | Phase::VetoResponse | Phase::ForcedDiscard
+                if seat == self.public.last_government.unwrap().chancellor =>
+            {
                 &self.policies.hand
             }
             _ => &[],
