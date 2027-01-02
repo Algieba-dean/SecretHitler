@@ -42,6 +42,7 @@ pub enum Error {
     Opening,
     Seat,
     Entropy,
+    Record,
     Shuffle,
     IllegalAction,
 }

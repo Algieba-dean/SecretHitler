@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/game-core", "crates/game-python"]
+members = ["crates/game-core", "crates/game-python", "crates/game-sim"]
 resolver = "3"
 
 [workspace.dependencies]

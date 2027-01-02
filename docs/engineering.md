@@ -131,3 +131,44 @@ Rust 用 `Game::record()`、`Game::summary()` 和 `Replay::load(&text)`。两端
 格式版本 1 的首行保存规则、组别、种子、实际身份、首任总统、牌序和行动数。后续行按行动位置保存座位、行动、各座位新增事件、实际洗牌结果、终局结果，每 32 步附完整快照。载入时逐行重建并比较规范编码和 CRC32，缺失洗牌不会回退到种子。请勿重新排版或改变字段顺序。校验可发现意外损坏，无法认证来源。位置错误通过 Rust `ReplayError.position` 或 Python `ValueError` 报告，首行为位置 0。
 
 运行 `cargo test --locked -p game-core --test legislation record`。按上文重建绑定后运行 `uv run --locked pytest tests/python/test_record.py`，验证写入进程退出后的两种重放方式及独立分支。
+
+### A 组随机单局与异常复现
+
+Rust 入口为 `game_sim::run_random(config, policy_seed, max_steps)`，返回 `Result<Run, game_core::Error>`。配置沿用 `game_core::Config`。成功时控制器位于 `run.game`，策略种子位于 `run.policy_seed`，异常详情位于 `run.anomaly`。正常完成时异常为空，按需调用 `game.record()` 保存完整记录。批量调用时每局创建独立的控制器和随机流。
+
+Python 的 `run_random` 接受 `new_game` 的全部配置和两个可选关键字参数 `policy_seed`、`max_steps`。环境种子和策略种子省略时各自从操作系统获取。策略种子派生各座位独立的采样流。控制器按座位顺序提交秘密选票，随机玩家只收到本座位非空的合法选项并均匀采样，无需查看历史。种子、记录和返回的控制器仅供审计。
+
+```python
+import json
+from pathlib import Path
+from game_python import run_random
+
+game, policy_seed, failure = run_random(7)
+if failure is None:
+    print(game.summary(), game.seed(), policy_seed)
+else:
+    Path("failure.json").write_text(json.dumps(failure), encoding="utf-8")
+```
+
+默认上限为 512 次成功行动（Rust 的 `DEFAULT_MAX_STEPS`）。若最后一步已分胜负则正常结束。仍未终局时返回 `StepLimit` 异常，若没有可行动者则返回 `NoLegalAction`，均无胜者。把上例改成 `run_random(8, seed=7, policy_seed=19, max_steps=35)` 可复现超限。在另一个进程读取保存的规则版本、人数、组别、种子、差异和实际行动前缀。
+
+```python
+import json
+from pathlib import Path
+from game_python import load_record
+
+failure = json.loads(Path("failure.json").read_text(encoding="utf-8"))
+prefix = load_record(failure["record"]).at(failure["position"])
+print(failure["expected"], failure["actual"], prefix.outcome())
+```
+
+快照和完整记录还原规则状态。要用相同策略复跑，同一构建下从开局传入两个种子和原配置。若指定了实际开局，需一并传入 `opening`。跨版本复盘使用实际记录。
+
+```powershell
+cargo test --locked -p game-core --test terminal --test legislation --test execution
+cargo test --locked -p game-sim
+uv sync --locked --reinstall-package game-python
+uv run --locked pytest tests/python/test_random.py
+```
+
+首条命令复用手写合法脚本验证五蓝、六红、希特勒当选与被处决。第二条默认用 proptest 生成 16 对种子，每对覆盖 5–10 人，按记录逐步核对法案、身份、出局和阶段约束。审计断言失败时在 `target/random-failure.json` 写入复现前缀与差异，缩减期间更新文件。该文件含私有数据。最后一条验证写入进程退出后恢复异常并用同一组种子跑完全局。B 组未实现。

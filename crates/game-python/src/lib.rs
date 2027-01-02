@@ -76,12 +76,10 @@ fn input<T: DeserializeOwned + Serialize>(value: &Bound<'_, PyAny>) -> PyResult<
     decode(data(value, 16)?)
 }
 
-#[pyfunction]
-#[pyo3(signature=(players, **options))]
-fn new_game(
+fn configuration(
     players: &Bound<'_, PyAny>,
     options: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Controller> {
+) -> PyResult<Config> {
     let mut config = serde_json::to_value(Config::new(input(players)?)).map_err(|_| invalid())?;
     if let Some(options) = options {
         let Value::Object(fields) = data(options, 16)? else {
@@ -94,7 +92,16 @@ fn new_game(
             config[key] = value;
         }
     }
-    game_core::new_game(decode(config)?)
+    decode(config)
+}
+
+#[pyfunction]
+#[pyo3(signature=(players, **options))]
+fn new_game(
+    players: &Bound<'_, PyAny>,
+    options: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Controller> {
+    game_core::new_game(configuration(players, options)?)
         .map(Controller)
         .map_err(error)
 }
@@ -223,8 +230,34 @@ impl Replay {
 #[pymodule]
 fn game_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Replay>()?;
+    module.add_function(wrap_pyfunction!(run_random, module)?)?;
     module.add_function(wrap_pyfunction!(load_record, module)?)?;
     module.add_class::<Controller>()?;
     module.add_function(wrap_pyfunction!(restore, module)?)?;
     module.add_function(wrap_pyfunction!(new_game, module)?)
+}
+
+#[pyfunction]
+#[pyo3(signature=(players, *, policy_seed=None, max_steps=None, **options))]
+fn run_random(
+    py: Python<'_>,
+    players: &Bound<'_, PyAny>,
+    policy_seed: Option<&Bound<'_, PyAny>>,
+    max_steps: Option<&Bound<'_, PyAny>>,
+    options: Option<&Bound<'_, PyDict>>,
+) -> PyResult<(Controller, u64, Py<PyAny>)> {
+    let run = game_sim::run_random(
+        configuration(players, options)?,
+        policy_seed.map(input).transpose()?,
+        max_steps
+            .map(input)
+            .transpose()?
+            .unwrap_or(game_sim::DEFAULT_MAX_STEPS),
+    )
+    .map_err(error)?;
+    Ok((
+        Controller(run.game),
+        run.policy_seed,
+        output(py, run.anomaly)?,
+    ))
 }

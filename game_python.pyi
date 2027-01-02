@@ -35,3 +35,13 @@ def new_game(
     seed: int | None = ...,
     opening: dict[str, Any] | None = ...,
 ) -> Game: ...
+def run_random(
+    players: int,
+    *,
+    group: str = ...,
+    rules: int = ...,
+    seed: int | None = ...,
+    opening: dict[str, Any] | None = ...,
+    policy_seed: int | None = ...,
+    max_steps: int | None = ...,
+) -> tuple[Game, int, dict[str, Any] | None]: ...
