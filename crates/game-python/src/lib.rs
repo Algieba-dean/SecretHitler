@@ -211,7 +211,8 @@ impl Replay {
             .map(Controller)
             .map_err(replay_error)
     }
-    fn from_start(&self, position: &Bound<'_, PyAny>) -> PyResult<Controller> {
+    #[pyo3(name = "from_start")]
+    fn replay_from_start(&self, position: &Bound<'_, PyAny>) -> PyResult<Controller> {
         self.0
             .from_start(input(position)?)
             .map(Controller)
