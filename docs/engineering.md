@@ -75,3 +75,25 @@ print(view["public"]["last_government"])
 Rust 的 `tie_reveals_in_seat_order_rotates_and_leaves_no_trace_of_rejected_inputs` 和 Python 的 `test_tie_reveals_together_in_seat_order` 使用相同的六人开局和首轮平票脚本，各自核对手写预期。pytest 还会通过 Hypothesis 在 5–10 人局比较插入非法行动前后的结果。
 
 立法阶段通过同一个 `step` 提交弃牌。玩家只能看到自己的 `hand` 和可见历史。控制器可用 `policies()`、`shuffles()` 审计牌堆与实际洗牌结果，使用 `step_with_shuffle(seat, action, order)` 在触发洗牌的一步指定自顶到底的新牌序。通过 `is_terminal()` 和 `outcome()` 检查终局，终局前结果为 `None`。
+
+### 从决策点创建独立分支
+
+可信控制器可在任意行动前保存完整快照。位置从 0 开始，每次成功行动加一，包括尚未揭晓的每张选票。策略只取得各自的观察与合法行动。固定真实身份和牌序的分支只用于全知视角分析，不能直接估算玩家视角行动胜率。
+
+```python
+from game_python import new_game, restore
+
+game = new_game(5, seed=7)
+president = game.opening()["president"]
+game.step(president, game.legal_actions(president)[0])
+checkpoint = game.snapshot()
+first = restore(checkpoint)
+second = first.fork()
+first.step(0, {"Vote": "Yes"})
+second.step(0, {"Vote": "No"})
+assert game.position() == 1
+```
+
+Rust 对应 `game.snapshot()`、`Game::restore(&checkpoint)`、`game.fork()` 和 `game.position()`。内存快照直接复制完整状态。外部 JSON 快照和 Python 字典按快照版本 1、规则版本 1 和 A 组校验，使用实际开局、行动和洗牌结果重新核对完整状态。后续洗牌由种子和已洗牌次数决定。缺失或不一致的记录会被拒绝。校验不证明数据来源，保管快照时须保护全部私有信息。
+
+用 `cargo test --locked -p game-core --test legislation snapshot` 复验未揭选票、手牌、洗牌和损坏输入。重建扩展后用 `uv run --locked pytest -k snapshot` 验证 Python 接口。
