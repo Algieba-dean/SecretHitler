@@ -90,6 +90,7 @@ pub fn new_game(config: Config) -> Result<Game, Error> {
         .unwrap_or_else(|| Opening::random(config.players, seed));
     let public = PublicState {
         players: config.players,
+        executed: Vec::new(),
         president: opening.president,
         phase: Phase::Nomination,
         outcome: None,
@@ -182,6 +183,8 @@ pub struct PublicState {
     pub fascist: u8,
     pub tracker: u8,
     pub last_government: Option<Government>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed: Vec<Seat>,
     pub players: u8,
     pub president: Seat,
 }
@@ -217,6 +220,7 @@ impl Game {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
+    Execute(Seat),
     Peek,
     Investigate(Seat),
     SpecialElection(Seat),
@@ -232,6 +236,16 @@ impl Game {
     pub fn legal_actions(&self, seat: Seat) -> Result<Vec<Action>, Error> {
         if seat.0 >= self.public.players {
             return Err(Error::Seat);
+        }
+        if self.public.executed.contains(&seat) {
+            return Ok(vec![]);
+        }
+        if seat == self.public.president && self.public.phase == Phase::Executive(Power::Execute) {
+            return Ok((0..self.public.players)
+                .map(Seat)
+                .filter(|&target| target != seat && !self.public.executed.contains(&target))
+                .map(Action::Execute)
+                .collect());
         }
         if self.public.phase == Phase::VetoResponse {
             return Ok(if seat == self.public.president {
@@ -282,7 +296,11 @@ impl Game {
         }
         Ok((0..self.public.players)
             .map(Seat)
-            .filter(|&target| target != seat && !self.public.term_limited(target))
+            .filter(|&target| {
+                target != seat
+                    && !self.public.executed.contains(&target)
+                    && !self.public.term_limited(target)
+            })
             .map(Action::Nominate)
             .collect())
     }
@@ -311,6 +329,7 @@ pub enum Phase {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
+    Executed(Seat),
     Peeked([Policy; 3]),
     Investigated(Seat),
     SpecialElectionCalled {
@@ -347,6 +366,15 @@ impl Game {
             return Err(Error::IllegalAction);
         }
         match action {
+            Action::Execute(target) => {
+                self.public.executed.push(target);
+                self.announce(Event::Executed(target));
+                if self.opening.roles[target.0 as usize] == Role::Hitler {
+                    self.end(Party::Liberal, Reason::HitlerExecuted);
+                } else {
+                    self.rotate();
+                }
+            }
             Action::SpecialElection(target) => {
                 self.announce(Event::SpecialElectionCalled {
                     president: seat,
@@ -382,7 +410,7 @@ impl Game {
             Action::Vote(ballot) => {
                 self.ballots[seat.0 as usize] = Some(ballot);
                 self.history[seat.0 as usize].push(Event::Voted(ballot));
-                if self.ballots.iter().all(Option::is_some) {
+                if self.ballots.iter().flatten().count() == self.public.living_count() {
                     self.reveal();
                 }
             }
@@ -452,16 +480,27 @@ impl Game {
             .special_election_caller
             .take()
             .unwrap_or(self.public.president);
-        self.public.president = Seat((previous.0 + 1) % self.public.players);
+        let mut next = previous;
+        loop {
+            next = Seat((next.0 + 1) % self.public.players);
+            if !self.public.executed.contains(&next) {
+                break;
+            }
+        }
+        self.public.president = next;
         self.public.phase = Phase::Nomination;
     }
 }
 
 impl PublicState {
+    pub fn living_count(&self) -> usize {
+        self.players as usize - self.executed.len()
+    }
     /// Applies to the chancellorship only.
     pub fn term_limited(&self, seat: Seat) -> bool {
-        self.last_government
-            .is_some_and(|g| seat == g.chancellor || (self.players > 5 && seat == g.president))
+        self.last_government.is_some_and(|g| {
+            seat == g.chancellor || (self.living_count() > 5 && seat == g.president)
+        })
     }
 }
 
@@ -549,6 +588,7 @@ pub enum Reason {
     FiveLiberal,
     SixFascist,
     HitlerElected,
+    HitlerExecuted,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
