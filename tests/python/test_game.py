@@ -12,7 +12,7 @@ def test_opening_is_private():
     assert game.seed() == 2**64 - 1
     assert game.opening() == new_game(5, seed=game.seed()).opening()
     view = game.observe(0)
-    assert set(view) == {"seat", "public", "known_roles", "history"}
+    assert set(view) == {"seat", "public", "known_roles", "history", "hand"}
     assert view["seat"] == 0
     assert view["public"]["phase"] == "Nomination"
     assert view["known_roles"][0] == game.opening()["roles"][0]
@@ -130,3 +130,51 @@ def test_unanimous_election_ignores_illegal_steps(players: int, seed: int):
             "president": president,
             "chancellor": target,
         }
+
+
+def fifth_hand(win: bool):
+    blue, red = "Liberal", "Fascist"
+    opening = {
+        "president": 4,
+        "roles": ["Hitler", "Fascist", blue, blue, blue],
+        "deck": [blue, red, red] * 4
+        + ([blue, red, red, blue, red] if win else [red, red, red, blue, blue]),
+    }
+    game = new_game(5, opening=opening, seed=7)
+    for p, c in [(4, 1), (0, 2), (1, 3), (2, 4), (3, 0)]:
+        game.step(p, {"Nominate": c})
+        for i in range(5):
+            game.step(i, {"Vote": "Yes"})
+        assert len(game.observe(p)["hand"]) == 3
+        assert game.observe(c)["hand"] == []
+        game.step(p, {"Discard": red})
+        if c:
+            game.step(c, {"Discard": red})
+    return game
+
+
+def test_fifth_blue_ends_without_reshuffle():
+    game = fifth_hand(True)
+    assert not game.is_terminal()
+    assert game.outcome() is None
+    outcome = {"winner": "Liberal", "reason": "FiveLiberal"}
+    assert game.step(0, {"Discard": "Fascist"})["history"][-1] == {"Ended": outcome}
+    assert game.is_terminal()
+    assert game.outcome() == outcome
+    assert game.shuffles() == []
+    assert game.policies()["draw"] == ["Liberal", "Fascist"]
+
+
+def test_short_draw_pile_recycles_only_the_remaining_cards():
+    game = fifth_hand(False)
+    blue, red = "Liberal", "Fascist"
+    order = [red, blue, red, blue] + [red] * 8
+    before = game.observe(0)
+    with pytest.raises(ValueError, match="^Shuffle$"):
+        game.step_with_shuffle(0, {"Discard": red}, [red] * 12)
+    assert game.observe(0) == before
+    assert game.shuffles() == []
+    view = game.step_with_shuffle(0, {"Discard": red}, order)
+    assert view["history"][-2:] == [{"Enacted": red}, "Shuffled"]
+    assert game.policies()["draw"] == order
+    assert game.shuffles() == [order]

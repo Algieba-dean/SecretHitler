@@ -73,3 +73,5 @@ print(view["public"]["last_government"])
 `game` 仅交给可信控制器。策略只接收自己的 `observe(seat)` 和 `legal_actions(seat)` 返回值。行动遵循 Rust serde 枚举表示，例如 `{"Nominate": 1}`。使用原生字典、列表、字符串和非负整数，省略种子或传入 `None` 可自动取种。控制器可通过 `seed()` 和 `opening()` 获取审计输入，用 `new_game(5, opening=...)` 重用实际分配。格式错误抛出 `ValueError("InvalidInput")`，规则错误沿用核心错误名，例如 `ValueError("IllegalAction")`。
 
 Rust 的 `tie_reveals_in_seat_order_rotates_and_leaves_no_trace_of_rejected_inputs` 和 Python 的 `test_tie_reveals_together_in_seat_order` 使用相同的六人开局和首轮平票脚本，各自核对手写预期。pytest 还会通过 Hypothesis 在 5–10 人局比较插入非法行动前后的结果。
+
+立法阶段通过同一个 `step` 提交弃牌。玩家只能看到自己的 `hand` 和可见历史。控制器可用 `policies()`、`shuffles()` 审计牌堆与实际洗牌结果，使用 `step_with_shuffle(seat, action, order)` 在触发洗牌的一步指定自顶到底的新牌序。通过 `is_terminal()` 和 `outcome()` 检查终局，终局前结果为 `None`。

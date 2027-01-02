@@ -97,6 +97,22 @@ fn new_game(
 }
 #[pymethods]
 impl Controller {
+    fn is_terminal(&self) -> bool {
+        self.0.is_terminal()
+    }
+
+    fn outcome(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        output(py, self.0.outcome())
+    }
+
+    fn policies(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        output(py, self.0.policies())
+    }
+
+    fn shuffles(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        output(py, self.0.shuffles())
+    }
+
     fn seed(&self) -> u64 {
         self.0.seed()
     }
@@ -107,6 +123,21 @@ impl Controller {
 
     fn legal_actions(&self, py: Python<'_>, seat: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         output(py, self.0.legal_actions(input(seat)?).map_err(error)?)
+    }
+
+    fn step_with_shuffle(
+        &mut self,
+        py: Python<'_>,
+        seat: &Bound<'_, PyAny>,
+        action: &Bound<'_, PyAny>,
+        order: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        output(
+            py,
+            self.0
+                .step_with_shuffle(input(seat)?, input(action)?, input(order)?)
+                .map_err(error)?,
+        )
     }
 
     fn step(
